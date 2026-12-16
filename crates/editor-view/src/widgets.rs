@@ -569,3 +569,110 @@ pub struct PeekBox {
     pub first_line: usize,
     pub focus: usize,
 }
+
+// ---- context menu ---------------------------------------------------------------------------
+
+/// What a context-menu row does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MenuCmd {
+    Separator,
+    Act(Action),
+    /// Paste asks the host for the clipboard text.
+    Paste,
+}
+
+#[derive(Clone, Debug)]
+pub struct MenuItem {
+    pub label: &'static str,
+    /// Right-aligned key binding, e.g. `Ctrl+X`.
+    pub keys: String,
+    pub cmd: MenuCmd,
+    pub enabled: bool,
+}
+
+impl MenuItem {
+    pub fn is_separator(&self) -> bool {
+        self.cmd == MenuCmd::Separator
+    }
+}
+
+/// The right-click menu.
+#[derive(Clone, Debug)]
+pub struct ContextMenu {
+    pub items: Vec<MenuItem>,
+    /// Where it was opened (window pixels); the painted position is clamped to the window.
+    pub x: f32,
+    pub y: f32,
+    pub selected: Option<usize>,
+}
+
+impl ContextMenu {
+    fn usable(&self, i: usize) -> bool {
+        self.items.get(i).is_some_and(|m| m.enabled && !m.is_separator())
+    }
+
+    /// Move the highlight to the next (`+1`) or previous (`-1`) usable row, wrapping.
+    pub fn step(&mut self, dir: isize) {
+        let n = self.items.len() as isize;
+        if n == 0 {
+            return;
+        }
+        let mut i = match self.selected {
+            Some(i) => i as isize,
+            None if dir > 0 => -1,
+            None => n,
+        };
+        for _ in 0..n {
+            i = (i + dir).rem_euclid(n);
+            if self.usable(i as usize) {
+                self.selected = Some(i as usize);
+                return;
+            }
+        }
+    }
+
+    pub fn hover(&mut self, i: Option<usize>) {
+        if let Some(i) = i.filter(|&i| self.usable(i)) {
+            self.selected = Some(i);
+        }
+    }
+
+    pub fn current(&self) -> Option<&MenuItem> {
+        self.selected.filter(|&i| self.usable(i)).map(|i| &self.items[i])
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+
+    fn item(label: &'static str, enabled: bool) -> MenuItem {
+        MenuItem { label, keys: String::new(), cmd: MenuCmd::Paste, enabled }
+    }
+
+    fn sep() -> MenuItem {
+        MenuItem { label: "", keys: String::new(), cmd: MenuCmd::Separator, enabled: true }
+    }
+
+    #[test]
+    fn stepping_skips_separators_and_disabled_rows_and_wraps() {
+        let mut m = ContextMenu { items: vec![item("a", true), sep(), item("b", false), item("c", true)], x: 0.0, y: 0.0, selected: None };
+        m.step(1);
+        assert_eq!(m.selected, Some(0));
+        m.step(1);
+        assert_eq!(m.selected, Some(3));
+        m.step(1);
+        assert_eq!(m.selected, Some(0), "wraps");
+        m.step(-1);
+        assert_eq!(m.selected, Some(3));
+    }
+
+    #[test]
+    fn hover_ignores_unusable_rows() {
+        let mut m = ContextMenu { items: vec![item("a", true), sep(), item("b", false)], x: 0.0, y: 0.0, selected: Some(0) };
+        m.hover(Some(1));
+        m.hover(Some(2));
+        assert_eq!(m.selected, Some(0));
+        assert_eq!(m.current().map(|i| i.label), Some("a"));
+    }
+}

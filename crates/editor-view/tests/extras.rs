@@ -230,3 +230,231 @@ fn clicking_a_breadcrumb_jumps_and_the_text_moves_below_the_bar() {
     let (_, y) = v.xy_of_offset(0);
     assert_eq!(y, g.text.y);
 }
+
+// ---- context menu -----------------------------------------------------------------------
+
+fn right_click(v: &mut EditorView, x: f32, y: f32) {
+    v.handle(InputEvent::MouseDown { x, y, button: MouseButton::Right, mods: Mods::NONE });
+}
+
+fn item_rect(v: &EditorView, label: &str) -> editor_view::Rect {
+    let (_, rows) = v.menu_rects().expect("menu open");
+    let i = v.menu.as_ref().unwrap().items.iter().position(|m| m.label == label).unwrap();
+    rows[i]
+}
+
+#[test]
+fn right_click_opens_a_menu_and_moves_the_caret_there() {
+    let mut v = view("alpha beta\ngamma\n");
+    let g = v.geometry();
+    right_click(&mut v, g.text.x + 100.0, g.text.y + 2.0);
+    let m = v.menu.as_ref().expect("menu opens");
+    for want in ["Go to Definition", "Rename Symbol", "Cut", "Copy", "Paste", "Select All", "Command Palette"] {
+        assert!(m.items.iter().any(|i| i.label == want), "missing {want}");
+    }
+    assert_eq!(m.items.iter().find(|i| i.label == "Cut").unwrap().keys, "Ctrl+X");
+    assert!(v.editor.selections().primary().head > 0, "caret moved under the pointer");
+    // no language server: its entries are present but disabled
+    assert!(!m.items.iter().find(|i| i.label == "Go to Definition").unwrap().enabled);
+    shot(&mut v, "extras_context_menu");
+}
+
+#[test]
+fn clicking_a_menu_item_runs_it_and_closes_the_menu() {
+    let mut v = view("alpha beta\n");
+    let g = v.geometry();
+    right_click(&mut v, g.text.x + 40.0, g.text.y + 2.0);
+    let r = item_rect(&v, "Select All");
+    v.handle(InputEvent::MouseDown { x: r.x + 10.0, y: r.y + r.h / 2.0, button: MouseButton::Left, mods: Mods::NONE });
+    assert!(v.menu.is_none());
+    let s = v.editor.selections().primary();
+    assert_eq!((s.start(), s.end()), (0, 11));
+}
+
+#[test]
+fn paste_from_the_menu_asks_the_host_for_the_clipboard() {
+    let mut v = view("x\n");
+    let g = v.geometry();
+    right_click(&mut v, g.text.x + 4.0, g.text.y + 2.0);
+    let r = item_rect(&v, "Paste");
+    v.handle(InputEvent::MouseDown { x: r.x + 10.0, y: r.y + 3.0, button: MouseButton::Left, mods: Mods::NONE });
+    assert!(v.drain_events().iter().any(|e| matches!(e, editor_view::ViewEvent::RequestPaste)));
+}
+
+#[test]
+fn menu_keys_navigate_and_escape_closes() {
+    let mut v = view("alpha\n");
+    let g = v.geometry();
+    right_click(&mut v, g.text.x + 4.0, g.text.y + 2.0);
+    key(&mut v, Key::Down, Mods::NONE);
+    let first = v.menu.as_ref().unwrap().current().unwrap().label;
+    assert_eq!(first, "Command Palette", "disabled language rows are skipped");
+    key(&mut v, Key::Escape, Mods::NONE);
+    assert!(v.menu.is_none());
+    // Enter runs the highlighted entry
+    right_click(&mut v, g.text.x + 4.0, g.text.y + 2.0);
+    key(&mut v, Key::Up, Mods::NONE); // wraps to the last usable row: Select All
+    key(&mut v, Key::Enter, Mods::NONE);
+    assert!(v.menu.is_none());
+    assert_eq!(v.editor.selections().primary().end(), 6);
+}
+
+#[test]
+fn clicking_outside_or_scrolling_dismisses_the_menu() {
+    let mut v = view("alpha\n");
+    let g = v.geometry();
+    right_click(&mut v, g.text.x + 4.0, g.text.y + 2.0);
+    v.handle(InputEvent::MouseDown { x: 700.0, y: 400.0, button: MouseButton::Left, mods: Mods::NONE });
+    assert!(v.menu.is_none());
+    assert_eq!(v.editor.selections().primary().head, 6, "the click still reached the editor (end of the text)");
+    right_click(&mut v, g.text.x + 4.0, g.text.y + 2.0);
+    v.handle(InputEvent::Wheel { dx: 0.0, dy: 3.0, mods: Mods::NONE });
+    assert!(v.menu.is_none());
+}
+
+#[test]
+fn the_menu_stays_inside_the_window_and_read_only_disables_edits() {
+    let mut v = view("alpha\n");
+    v.options.read_only = true;
+    let g = v.geometry();
+    right_click(&mut v, g.text.right() - 2.0, g.text.bottom() - 2.0);
+    let (panel, _) = v.menu_rects().unwrap();
+    assert!(panel.right() <= 900.0 && panel.bottom() <= 500.0 && panel.x >= 0.0 && panel.y >= 0.0, "{panel:?}");
+    let m = v.menu.as_ref().unwrap();
+    assert!(!m.items.iter().find(|i| i.label == "Cut").unwrap().enabled);
+    assert!(!m.items.iter().find(|i| i.label == "Paste").unwrap().enabled);
+    assert!(m.items.iter().find(|i| i.label == "Copy").unwrap().enabled);
+}
+
+#[test]
+fn language_actions_enable_with_server_features() {
+    let mut v = view("alpha\n");
+    v.features.definition = true;
+    v.features.rename = true;
+    let g = v.geometry();
+    right_click(&mut v, g.text.x + 4.0, g.text.y + 2.0);
+    let m = v.menu.as_ref().unwrap();
+    assert!(m.items.iter().find(|i| i.label == "Go to Definition").unwrap().enabled);
+    assert!(m.items.iter().find(|i| i.label == "Rename Symbol").unwrap().enabled);
+    assert!(!m.items.iter().find(|i| i.label == "Format Document").unwrap().enabled);
+}
+
+// ---- drag and drop of text ------------------------------------------------------------------
+
+fn cell_x(v: &EditorView, col: usize) -> f32 {
+    let g = v.geometry();
+    v.xy_of_offset(col).0 + g.cell_w * 0.5
+}
+
+fn mouse(v: &mut EditorView, ev: &str, x: f32, y: f32, ctrl: bool) {
+    let mods = Mods { ctrl, ..Mods::NONE };
+    v.handle(match ev {
+        "down" => InputEvent::MouseDown { x, y, button: MouseButton::Left, mods: Mods::NONE },
+        "move" => InputEvent::MouseMove { x, y, mods },
+        _ => InputEvent::MouseUp { x, y, button: MouseButton::Left },
+    });
+}
+
+#[test]
+fn dragging_selected_text_moves_it() {
+    let mut v = view("one two three\n");
+    select(&mut v, 4, 7); // "two"
+    let y = v.geometry().text.y + 2.0;
+    let (from, to) = (cell_x(&v, 5), cell_x(&v, 13));
+    mouse(&mut v, "down", from, y, false);
+    mouse(&mut v, "move", from + 30.0, y, false);
+    mouse(&mut v, "move", to, y, false);
+    assert_eq!(v.drop_target(), Some(13), "the drop marker follows the pointer");
+    shot(&mut v, "extras_drag");
+    mouse(&mut v, "up", to, y, false);
+    assert_eq!(v.editor.text(), "one  threetwo\n");
+    let s = v.editor.selections().primary();
+    assert_eq!((s.start(), s.end()), (10, 13), "the moved text stays selected");
+    // one undo step
+    key(&mut v, Key::Char('z'), Mods::CTRL);
+    assert_eq!(v.editor.text(), "one two three\n");
+}
+
+#[test]
+fn dragging_backwards_moves_it_before() {
+    let mut v = view("one two three\n");
+    select(&mut v, 8, 13); // "three"
+    let y = v.geometry().text.y + 2.0;
+    let (from, to) = (cell_x(&v, 10), cell_x(&v, 0));
+    mouse(&mut v, "down", from, y, false);
+    mouse(&mut v, "move", to + 20.0, y, false);
+    let half = g_half(&v);
+    mouse(&mut v, "move", to - half, y, false);
+    mouse(&mut v, "up", to, y, false);
+    assert_eq!(v.editor.text(), "threeone two \n");
+    let s = v.editor.selections().primary();
+    assert_eq!((s.start(), s.end()), (0, 5));
+}
+
+fn g_half(v: &EditorView) -> f32 {
+    v.geometry().cell_w * 0.5
+}
+
+#[test]
+fn holding_ctrl_copies_instead() {
+    let mut v = view("ab cd\n");
+    select(&mut v, 0, 2);
+    let y = v.geometry().text.y + 2.0;
+    let (from, to) = (cell_x(&v, 0), cell_x(&v, 5));
+    mouse(&mut v, "down", from, y, false);
+    mouse(&mut v, "move", from + 40.0, y, true);
+    mouse(&mut v, "move", to, y, true);
+    mouse(&mut v, "up", to, y, true);
+    assert_eq!(v.editor.text(), "ab cdab\n");
+    let s = v.editor.selections().primary();
+    assert_eq!((s.start(), s.end()), (5, 7));
+}
+
+#[test]
+fn a_plain_click_inside_a_selection_just_places_the_caret() {
+    let mut v = view("one two three\n");
+    select(&mut v, 4, 7);
+    let y = v.geometry().text.y + 2.0;
+    let x = cell_x(&v, 5) - 3.0; // left half of the cell: caret goes before the char
+    mouse(&mut v, "down", x, y, false);
+    mouse(&mut v, "up", x, y, false);
+    assert!(v.editor.selections().primary().is_empty());
+    assert_eq!(v.editor.text(), "one two three\n");
+    assert_eq!(v.editor.selections().primary().head, 5, "caret lands where the pointer was");
+}
+
+#[test]
+fn dropping_inside_the_dragged_text_changes_nothing() {
+    let mut v = view("one two three\n");
+    select(&mut v, 4, 7);
+    let y = v.geometry().text.y + 2.0;
+    let (from, to) = (cell_x(&v, 4), cell_x(&v, 6));
+    mouse(&mut v, "down", from, y, false);
+    mouse(&mut v, "move", from + 20.0, y, false);
+    mouse(&mut v, "move", to, y, false);
+    mouse(&mut v, "up", to, y, false);
+    assert_eq!(v.editor.text(), "one two three\n");
+}
+
+#[test]
+fn read_only_views_do_not_start_a_drag_and_pressing_off_the_selection_still_selects() {
+    let mut v = view("one two three\n");
+    v.options.read_only = true;
+    select(&mut v, 4, 7);
+    let y = v.geometry().text.y + 2.0;
+    let (from, to) = (cell_x(&v, 5), cell_x(&v, 13));
+    mouse(&mut v, "down", from, y, false);
+    mouse(&mut v, "move", to, y, false);
+    mouse(&mut v, "up", to, y, false);
+    assert_eq!(v.editor.text(), "one two three\n");
+    // editable: pressing outside the selection starts a normal selection drag
+    let mut v = view("one two three\n");
+    select(&mut v, 4, 7);
+    let (a, b) = (cell_x(&v, 8), cell_x(&v, 10));
+    mouse(&mut v, "down", a, y, false);
+    mouse(&mut v, "move", b, y, false);
+    mouse(&mut v, "up", b, y, false);
+    let s = v.editor.selections().primary();
+    assert_eq!(v.editor.text(), "one two three\n");
+    assert!(s.start() >= 8 && s.end() <= 11 && !s.is_empty(), "{s:?}");
+}

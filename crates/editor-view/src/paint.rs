@@ -269,6 +269,7 @@ impl EditorView {
         self.paint_peek(&mut cv, &g);
         self.paint_find(&mut cv, &g);
         self.paint_picker(&mut cv, &g);
+        self.paint_menu(&mut cv, &g);
         lap("overlays");
         Frame { width: self.width.round() as u32, height: self.height.round() as u32, clear: self.theme.background, layers: cv.finish() }
     }
@@ -545,8 +546,17 @@ impl EditorView {
             }
         }
 
+        // drop marker of a text drag
+        if let Some(at) = self.drop_target() {
+            let pos = buf.offset_to_position(at);
+            if let Some(r) = Self::row_for(&vis, pos.line, pos.col) {
+                let x = self.row_x(g, r, pos.col);
+                cv.rect(Rect::new(x, r.y, (2.0 * self.scale).round().max(1.0), g.line_h), th.accent);
+            }
+        }
+
         // carets
-        if self.cursor_visible() && self.focus == Focus::Editor {
+        if self.cursor_visible() && self.focus == Focus::Editor && self.drop_target().is_none() {
             let cw_px = (2.0 * self.scale).round().max(1.0);
             for s in sels.iter() {
                 let pos = buf.offset_to_position(s.head);
@@ -901,6 +911,29 @@ impl EditorView {
             self.paint_field(cv, g, r.replace_input, &f.replace, self.focus == Focus::Find && f.focus == FindFocus::Replace, "Replace", 0.0);
             self.button(cv, g, r.replace_one, "⏎", false, h(r.replace_one));
             self.button(cv, g, r.replace_all, "⏎⏎", false, h(r.replace_all));
+        }
+    }
+
+    fn paint_menu(&self, cv: &mut Canvas, g: &Geometry) {
+        let (Some(m), Some((panel, rows))) = (&self.menu, self.menu_rects()) else { return };
+        let th = &self.theme;
+        cv.layer(None);
+        self.panel(cv, panel);
+        let pad = (10.0 * self.scale).round();
+        for (i, (item, row)) in m.items.iter().zip(&rows).enumerate() {
+            if item.is_separator() {
+                cv.rect(Rect::new(row.x + pad * 0.5, row.y + (row.h / 2.0).floor(), row.w - pad, 1.0), th.widget_border);
+                continue;
+            }
+            let selected = m.selected == Some(i);
+            if selected {
+                cv.rect(*row, th.list_selected_bg);
+            }
+            let fg = if !item.enabled { th.widget_dim } else if selected && !th.dark { Color::hex(0xffffff) } else { th.widget_fg };
+            let y = row.y + (row.h - g.line_h) / 2.0;
+            cv.text(row.x + pad, y, item.label, fg);
+            let kw = item.keys.chars().count() as f32 * g.cell_w;
+            cv.text(row.right() - pad - kw, y, &item.keys, if selected { fg } else { th.widget_dim });
         }
     }
 

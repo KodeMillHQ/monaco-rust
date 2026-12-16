@@ -112,6 +112,8 @@ pub enum Focus {
 enum Drag {
     None,
     Text { lo: usize, hi: usize, unit: Unit },
+    /// Pressed on selected text: a click if released in place, a move/copy once dragged.
+    Move { lo: usize, hi: usize, px: f32, py: f32, active: bool, drop: usize },
     Gutter { anchor_line: usize },
     Minimap,
     VBar { grab: f32 },
@@ -172,6 +174,8 @@ pub struct EditorView {
     pub symbols: Vec<ViewSymbol>,
     pub(crate) find_memory: Option<(String, FindOptions)>,
     pub picker: Option<Picker>,
+    /// The open right-click menu.
+    pub menu: Option<ContextMenu>,
     pub completion: Option<CompletionPopup>,
     pub hover: Option<HoverBox>,
     pub(crate) hover_pending: Option<(usize, Instant)>,
@@ -184,6 +188,8 @@ pub struct EditorView {
     pub file_name: String,
     drag: Drag,
     drag_base: Option<SelectionSet>,
+    /// Ctrl held during a text drag: copy instead of move.
+    drag_copy: bool,
     pub(crate) last_click: Option<(Instant, f32, f32, u8)>,
     pub mouse: Option<(f32, f32)>,
     pub(crate) now: Instant,
@@ -226,6 +232,7 @@ impl EditorView {
             symbols: Vec::new(),
             find_memory: None,
             picker: None,
+            menu: None,
             completion: None,
             hover: None,
             hover_pending: None,
@@ -238,6 +245,7 @@ impl EditorView {
             file_name: "untitled".into(),
             drag: Drag::None,
             drag_base: None,
+            drag_copy: false,
             last_click: None,
             mouse: None,
             now,
@@ -880,7 +888,7 @@ impl EditorView {
             InputEvent::Text(s) => self.on_text(&s),
             InputEvent::Preedit(s) => self.preedit = s,
             InputEvent::MouseDown { x, y, button, mods } => self.on_mouse_down(x, y, button, mods),
-            InputEvent::MouseUp { .. } => self.drag = Drag::None,
+            InputEvent::MouseUp { x, y, .. } => self.on_mouse_up(x, y),
             InputEvent::MouseMove { x, y, mods } => self.on_mouse_move(x, y, mods),
             InputEvent::Wheel { dx, dy, mods } => self.on_wheel(dx, dy, mods),
             InputEvent::MouseLeave => {
@@ -941,6 +949,15 @@ impl EditorView {
 
     fn on_key(&mut self, key: Key, mods: Mods) {
         self.preedit.clear();
+        if self.menu.is_some() {
+            match (key, mods) {
+                (Key::Up, Mods::NONE) => self.menu.as_mut().unwrap().step(-1),
+                (Key::Down, Mods::NONE) => self.menu.as_mut().unwrap().step(1),
+                (Key::Enter, Mods::NONE) => self.menu_run_selected(),
+                _ => self.menu = None,
+            }
+            return;
+        }
         // Modal picker first.
         if self.picker.is_some() {
             self.picker_key(key, mods);
@@ -994,6 +1011,76 @@ impl EditorView {
         let table = action_table(self.page_rows());
         if let Some(a) = lookup(&table, key, mods) {
             self.run_action(a);
+        }
+    }
+
+    // ---- context menu -----------------------------------------------------------------------
+
+    /// Open the right-click menu at a window position.
+    pub fn open_context_menu(&mut self, x: f32, y: f32) {
+        let table = action_table(self.page_rows());
+        let keys_of = |a: &Action| table.iter().find(|i| &i.action == a).and_then(|i| i.keys).map(|(k, m)| crate::input::describe_keys(k, m)).unwrap_or_default();
+        let ro = self.options.read_only;
+        let f = &self.features;
+        let act = |label: &'static str, a: Action, enabled: bool| MenuItem { keys: keys_of(&a), label, cmd: MenuCmd::Act(a), enabled };
+        let sep = || MenuItem { label: "", keys: String::new(), cmd: MenuCmd::Separator, enabled: true };
+        let items = vec![
+            act("Go to Definition", Action::GotoDefinition, f.definition),
+            act("Peek Definition", Action::PeekDefinition, f.definition),
+            act("Find All References", Action::FindReferences, f.references),
+            sep(),
+            act("Rename Symbol", Action::Rename, f.rename && !ro),
+            act("Format Document", Action::FormatDocument, f.format && !ro),
+            act("Command Palette", Action::CommandPalette, true),
+            sep(),
+            act("Cut", Action::Edit(Command::Cut), !ro),
+            act("Copy", Action::Edit(Command::Copy), true),
+            MenuItem { label: "Paste", keys: "Ctrl+V".into(), cmd: MenuCmd::Paste, enabled: !ro },
+            sep(),
+            act("Select All", Action::Edit(Command::SelectAll), true),
+        ];
+        self.hover = None;
+        self.completion = None;
+        self.menu = Some(ContextMenu { items, x, y, selected: None });
+    }
+
+    /// Panel and per-item rectangles (separators included) of the open menu.
+    pub fn menu_rects(&self) -> Option<(Rect, Vec<Rect>)> {
+        let m = self.menu.as_ref()?;
+        let g = self.geometry();
+        let pad = (10.0 * self.scale).round();
+        let row_h = (g.line_h * 1.35).round();
+        let sep_h = (9.0 * self.scale).round();
+        let cells = |s: &str| s.chars().count();
+        let label_w = m.items.iter().map(|i| cells(i.label)).max().unwrap_or(0);
+        let keys_w = m.items.iter().map(|i| cells(&i.keys)).max().unwrap_or(0);
+        let w = ((label_w + keys_w + 4) as f32 * g.cell_w + 2.0 * pad).max(200.0 * self.scale);
+        let h: f32 = m.items.iter().map(|i| if i.is_separator() { sep_h } else { row_h }).sum::<f32>() + 2.0 * (4.0 * self.scale).round();
+        let x = m.x.min(self.width - w).max(0.0);
+        let y = if m.y + h > self.height { (m.y - h).max(0.0) } else { m.y };
+        let panel = Rect::new(x, y, w, h);
+        let mut cy = y + (4.0 * self.scale).round();
+        let rows = m
+            .items
+            .iter()
+            .map(|i| {
+                let hh = if i.is_separator() { sep_h } else { row_h };
+                let r = Rect::new(x + 1.0, cy, w - 2.0, hh);
+                cy += hh;
+                r
+            })
+            .collect();
+        Some((panel, rows))
+    }
+
+    fn menu_run_selected(&mut self) {
+        let Some(cmd) = self.menu.as_ref().and_then(|m| m.current()).map(|i| i.cmd.clone()) else { return };
+        self.menu = None;
+        self.focus = Focus::Editor;
+        match cmd {
+            MenuCmd::Act(a) => self.run_action(a),
+            MenuCmd::Paste => self.events.push(ViewEvent::RequestPaste),
+            MenuCmd::Separator => {}
         }
     }
 
@@ -1636,6 +1723,7 @@ impl EditorView {
     // ---- mouse ------------------------------------------------------------------------------------
 
     fn on_wheel(&mut self, dx: f32, dy: f32, mods: Mods) {
+        self.menu = None;
         if mods.ctrl {
             self.zoom(if dy < 0.0 { 1.0 } else { -1.0 });
             return;
@@ -1651,6 +1739,13 @@ impl EditorView {
     fn on_mouse_move(&mut self, x: f32, y: f32, _mods: Mods) {
         self.mouse = Some((x, y));
         let g = self.geometry();
+        if let Some((_, rows)) = self.menu_rects() {
+            let hit = rows.iter().position(|r| r.contains(x, y));
+            if let Some(m) = self.menu.as_mut() {
+                m.hover(hit);
+            }
+            return;
+        }
         match self.drag {
             Drag::Text { lo, hi, unit } => {
                 // Dragging past an edge scrolls.
@@ -1668,6 +1763,19 @@ impl EditorView {
                     None => SelectionSet::single(sel),
                 };
                 self.editor.set_selections(set);
+                return;
+            }
+            Drag::Move { lo, hi, px, py, active, .. } => {
+                self.drag_copy = _mods.ctrl;
+                let active = active || (x - px).abs() > 4.0 || (y - py).abs() > 4.0;
+                if y < g.text.y {
+                    self.scroll_y -= (g.text.y - y).min(g.line_h * 2.0) * 0.5 + 1.0;
+                } else if y > g.text.bottom() {
+                    self.scroll_y += (y - g.text.bottom()).min(g.line_h * 2.0) * 0.5 + 1.0;
+                }
+                self.clamp_scroll();
+                let drop = self.offset_at(x, y.clamp(g.text.y, g.text.bottom() - 1.0));
+                self.drag = Drag::Move { lo, hi, px, py, active, drop };
                 return;
             }
             Drag::Gutter { anchor_line } => {
@@ -1787,6 +1895,7 @@ impl EditorView {
                 if !sel {
                     self.editor.set_selections(SelectionSet::single(Selection::caret(off)));
                 }
+                self.open_context_menu(x, y);
             }
             return;
         }
@@ -1865,6 +1974,16 @@ impl EditorView {
             self.events.push(ViewEvent::RequestDefinition { offset: off });
             return;
         }
+        // pressing on selected text starts a drag-and-drop (or collapses to a caret on a plain click)
+        if count == 1 && !mods.shift && !mods.alt && !mods.ctrl && !self.options.read_only {
+            let under = self.offset_at(x - g.cell_w * 0.5 + 0.01, y);
+            if let Some(s) = self.editor.selections().iter().find(|s| !s.is_empty() && s.start() <= under && under < s.end()) {
+                self.drag = Drag::Move { lo: s.start(), hi: s.end(), px: x, py: y, active: false, drop: off };
+                self.drag_copy = false;
+                self.drag_base = None;
+                return;
+            }
+        }
         let unit = match count {
             1 => Unit::Char,
             2 => Unit::Word,
@@ -1890,8 +2009,73 @@ impl EditorView {
         self.editor.doc.break_undo_group();
     }
 
+    fn on_mouse_up(&mut self, _x: f32, _y: f32) {
+        let drag = std::mem::replace(&mut self.drag, Drag::None);
+        let Drag::Move { lo, hi, active, drop, .. } = drag else { return };
+        if !active {
+            // it was a plain click inside the selection
+            self.editor.set_selections(SelectionSet::single(Selection::caret(drop)));
+            self.blink_epoch = self.now;
+            return;
+        }
+        if self.drag_copy || drop < lo || drop > hi {
+            self.drop_text(lo, hi, drop, self.drag_copy);
+        }
+    }
+
+    /// Move (or copy) `lo..hi` to `at`, as one undo step. The result stays selected.
+    pub fn drop_text(&mut self, lo: usize, hi: usize, at: usize, copy: bool) {
+        if self.options.read_only || lo >= hi {
+            return;
+        }
+        let text = self.editor.buffer().slice_to_string(lo..hi);
+        let len = hi - lo;
+        let mut edits = Vec::new();
+        let new_start;
+        if copy {
+            edits.push(Edit::replace(at, at, text));
+            new_start = at;
+        } else if at < lo {
+            edits.push(Edit::replace(at, at, text));
+            edits.push(Edit::replace(lo, hi, String::new()));
+            new_start = at;
+        } else {
+            edits.push(Edit::replace(lo, hi, String::new()));
+            edits.push(Edit::replace(at, at, text));
+            new_start = at - len;
+        }
+        // for a copy the old text stays, and the new copy is selected where it landed
+        let sel = SelectionSet::single(Selection::new(new_start, new_start + len));
+        self.editor.doc.break_undo_group();
+        let _ = self.editor.doc.apply(edits, Some(sel), EditKind::Other);
+        self.editor.doc.break_undo_group();
+        self.after_edit_command();
+    }
+
+    /// Where a dragged piece of text would land, while a text drag is in progress.
+    pub fn drop_target(&self) -> Option<usize> {
+        match self.drag {
+            Drag::Move { active: true, drop, .. } => Some(drop),
+            _ => None,
+        }
+    }
+
     fn overlay_click(&mut self, _x: f32, _y: f32, _b: MouseButton) -> Option<bool> {
         let (x, y) = (_x, _y);
+        if let Some((panel, rows)) = self.menu_rects() {
+            if let Some(i) = rows.iter().position(|r| r.contains(x, y)) {
+                if _b == MouseButton::Left {
+                    if let Some(m) = self.menu.as_mut() {
+                        m.hover(Some(i));
+                    }
+                    self.menu_run_selected();
+                }
+                return Some(true);
+            }
+            self.menu = None;
+            // a click on the menu's own padding is swallowed; elsewhere it falls through
+            return if panel.contains(x, y) { Some(true) } else { None };
+        }
         if let Some(rects) = self.picker_rects() {
             if !rects.panel.contains(x, y) {
                 self.picker = None;
