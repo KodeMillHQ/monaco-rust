@@ -200,6 +200,8 @@ pub enum PickerData {
     Run(Action),
     Line(usize),
     Custom(usize),
+    /// Jump to this char offset of the document.
+    Offset(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -216,6 +218,8 @@ pub enum PickerMode {
     GotoLine,
     /// Items supplied by the host (quick open, symbols).
     Custom,
+    /// A single-line prompt (rename): Enter submits the text.
+    Input,
 }
 
 pub struct Picker {
@@ -237,6 +241,8 @@ pub enum PickerOutcome {
     Choose(PickerData),
     /// Go-to-line text confirmed.
     Goto(String),
+    /// An input prompt was confirmed.
+    Submit(String),
     Clipboard(String),
     RequestPaste,
 }
@@ -293,6 +299,7 @@ impl Picker {
             (Key::Enter, _) => {
                 return match self.mode {
                     PickerMode::GotoLine => PickerOutcome::Goto(self.field.text()),
+                    PickerMode::Input => PickerOutcome::Submit(self.field.text()),
                     _ => match self.filtered.get(self.selected) {
                         Some((i, _)) => PickerOutcome::Choose(self.items[*i].data.clone()),
                         None => PickerOutcome::None,
@@ -396,6 +403,31 @@ pub struct ViewDiagnostic {
     pub severity: Severity,
     pub message: String,
     pub source: String,
+}
+
+/// A symbol of the document (outline entry), in char offsets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewSymbol {
+    pub name: String,
+    /// Kind label shown on the right ("function", "struct", ...).
+    pub kind: String,
+    pub start: usize,
+    pub end: usize,
+    /// Nesting depth (0 = top level).
+    pub depth: usize,
+}
+
+/// Text for the peek panel: a few lines around a definition or reference.
+#[derive(Clone, Debug)]
+pub struct PeekData {
+    pub title: String,
+    /// The lines to show.
+    pub text: String,
+    /// Line number (0-based) of the first line of `text` in its file.
+    pub first_line: usize,
+    /// Index within `text` of the line to emphasise.
+    pub focus: usize,
+    pub lang: Option<editor_syntax::Lang>,
 }
 
 /// Text in a small floating box next to a position.
@@ -527,4 +559,13 @@ mod tests {
         w.session.refresh(&b);
         assert!(!w.status(0).is_empty() && w.status(0) != "No results");
     }
+}
+
+/// The open peek panel (built from `PeekData`).
+pub struct PeekBox {
+    pub title: String,
+    pub buf: editor_core::Buffer,
+    pub hl: editor_syntax::Highlighter,
+    pub first_line: usize,
+    pub focus: usize,
 }

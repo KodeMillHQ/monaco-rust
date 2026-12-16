@@ -195,7 +195,7 @@ impl EditorView {
         let in_h = (lh * 1.6).round();
         let row_h = (lh * 1.4).round();
         let n = p.filtered.len().min(PICKER_ROWS);
-        let hint_h = if p.mode == PickerMode::GotoLine { row_h } else { 0.0 };
+        let hint_h = if matches!(p.mode, PickerMode::GotoLine | PickerMode::Input) { row_h } else { 0.0 };
         let h = pad * 2.0 + in_h + hint_h + if n > 0 { pad + n as f32 * row_h } else { 0.0 };
         let panel = Rect::new(x, (6.0 * s).round(), w, h);
         let input = Rect::new(panel.x + pad, panel.y + pad, w - 2.0 * pad, in_h);
@@ -261,6 +261,7 @@ impl EditorView {
         self.paint_signature(&mut cv, &g);
         self.paint_completion(&mut cv, &g);
         self.paint_hover(&mut cv, &g);
+        self.paint_peek(&mut cv, &g);
         self.paint_find(&mut cv, &g);
         self.paint_picker(&mut cv, &g);
         lap("overlays");
@@ -817,7 +818,7 @@ impl EditorView {
         self.panel(cv, r.panel);
         let placeholder = if p.mode == PickerMode::GotoLine { "Go to line (e.g. 42 or 42:7)" } else { p.prompt.as_str() };
         self.paint_field(cv, g, r.input, &p.field, true, placeholder, 0.0);
-        if p.mode == PickerMode::GotoLine {
+        if matches!(p.mode, PickerMode::GotoLine | PickerMode::Input) {
             let y = r.input.bottom() + (6.0 * self.scale).round();
             cv.text(r.input.x, y, &fit(&p.hint, ((r.input.w / g.cell_w) as usize).max(10)), th.widget_dim);
         }
@@ -935,6 +936,57 @@ impl EditorView {
         self.panel(cv, r);
         for (i, l) in lines.iter().enumerate() {
             cv.text(r.x + g.cell_w, r.y + (4.0 * self.scale).round() + i as f32 * g.line_h, l, th.widget_fg);
+        }
+    }
+
+    /// The peek panel: a few lines of another place, under the caret line.
+    fn paint_peek(&self, cv: &mut Canvas, g: &Geometry) {
+        let Some(p) = &self.peek else { return };
+        let th = &self.theme;
+        let n = p.buf.len_lines().min(12);
+        let w = (self.width - g.gutter.w - 40.0 * self.scale).min(100.0 * g.cell_w).max(20.0 * g.cell_w).round();
+        let hgt = (n + 1) as f32 * g.line_h + (8.0 * self.scale).round();
+        let (_, cy) = self.xy_of_offset(self.editor.selections().primary().head);
+        let x = (g.text.x + (8.0 * self.scale).round()).min(self.width - w).max(0.0);
+        let below = cy + g.line_h + 2.0;
+        let y = if below + hgt <= g.text.bottom() { below } else { (cy - hgt - 2.0).max(0.0) };
+        let r = Rect::new(x, y, w, hgt);
+        self.panel(cv, r);
+        let pad = g.cell_w;
+        cv.rect(Rect::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, g.line_h + 2.0), th.list_hover_bg);
+        cv.text(r.x + pad, r.y + 1.0, &fit(&p.title, (((r.w - 2.0 * pad) / g.cell_w) as usize).max(4)), th.widget_fg);
+        let lines: Vec<usize> = (0..n).collect();
+        let spans = spans_runs(&p.hl, &p.buf, &lines);
+        let digits = (p.first_line + n).to_string().len();
+        let code_x = r.x + pad + (digits + 2) as f32 * g.cell_w;
+        let tab = self.editor.config.tab_size;
+        for (i, line) in lines.iter().enumerate() {
+            let ly = r.y + (4.0 * self.scale).round() + (i + 1) as f32 * g.line_h;
+            if i == p.focus {
+                cv.rect(Rect::new(r.x + 1.0, ly, r.w - 2.0, g.line_h), th.list_selected_bg);
+            }
+            let num = (p.first_line + i + 1).to_string();
+            cv.text(r.x + pad + (digits - num.len()) as f32 * g.cell_w, ly, &num, th.line_number);
+            let mut vis = 0usize;
+            let mut si = 0;
+            for (col, ch) in p.buf.line_text(*line).chars().enumerate() {
+                while si < spans[i].len() && spans[i][si].end_col <= col {
+                    si += 1;
+                }
+                let w = if ch == '\t' { tab - vis % tab } else { ch.width().unwrap_or(0) };
+                let x = code_x + vis as f32 * g.cell_w;
+                if x + g.cell_w > r.right() - 2.0 {
+                    break;
+                }
+                if !ch.is_whitespace() && w > 0 {
+                    let color = match spans[i].get(si) {
+                        Some(sp) if sp.start_col <= col => th.token_color(sp.kind),
+                        _ => th.foreground,
+                    };
+                    cv.glyph(x, ly, ch, color);
+                }
+                vis += w;
+            }
         }
     }
 

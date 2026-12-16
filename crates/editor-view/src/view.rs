@@ -24,6 +24,19 @@ pub enum ViewEvent {
     RequestHover { offset: usize },
     RequestSignatureHelp { offset: usize },
     RequestDefinition { offset: usize },
+    /// The rename prompt was confirmed.
+    RequestRename { offset: usize, new_name: String },
+    RequestReferences { offset: usize },
+    /// Show the definition in a peek panel: answer with `EditorView::show_peek`.
+    RequestPeek { offset: usize },
+    /// Quick fixes for this range (the selection, or the caret twice).
+    RequestCodeActions { start: usize, end: usize },
+    /// Format the document, or just this range.
+    RequestFormat { range: Option<(usize, usize)> },
+    /// The outline was asked for: answer with `EditorView::show_symbols`.
+    RequestSymbols,
+    /// Enter in the peek panel: open the peeked location.
+    PeekOpen,
     /// The user asked for the file picker: answer with `EditorView::open_picker`.
     RequestQuickOpen,
     /// A custom picker row was chosen (index given to `open_picker`).
@@ -71,6 +84,11 @@ pub struct LanguageFeatures {
     pub hover: bool,
     pub signature: bool,
     pub definition: bool,
+    pub rename: bool,
+    pub references: bool,
+    pub code_actions: bool,
+    pub format: bool,
+    pub symbols: bool,
     pub completion_triggers: Vec<char>,
     pub signature_triggers: Vec<char>,
 }
@@ -135,6 +153,10 @@ pub struct EditorView {
     /// Row layout while soft wrap is on (folds and wrapped lines together).
     pub(crate) wrap: Option<WrapMap>,
     pub find: Option<FindWidget>,
+    pub peek: Option<PeekBox>,
+    /// What a confirmed input prompt is for.
+    input_for: Option<usize>,
+    pub symbols: Vec<ViewSymbol>,
     pub(crate) find_memory: Option<(String, FindOptions)>,
     pub picker: Option<Picker>,
     pub completion: Option<CompletionPopup>,
@@ -185,6 +207,9 @@ impl EditorView {
             max_line_len: 0,
             wrap: None,
             find: None,
+            peek: None,
+            input_for: None,
+            symbols: Vec::new(),
             find_memory: None,
             picker: None,
             completion: None,
@@ -264,6 +289,75 @@ impl EditorView {
         self.glyphs.set_font_size((self.options.font_pt * scale).round());
         self.sync_layout();
         self.clamp_scroll();
+    }
+
+    /// A short message next to the caret (like a hover that needs no server).
+    pub fn notify(&mut self, text: &str) {
+        let offset = self.editor.selections().primary().head;
+        self.hover = Some(HoverBox { text: text.to_string(), offset });
+    }
+
+    /// Replace `(start, end, text)` ranges as one undoable step (a server's
+    /// edits: rename, format, quick fix). Returns false if they overlap or the
+    /// view is read-only.
+    pub fn apply_text_edits(&mut self, mut edits: Vec<(usize, usize, String)>) -> bool {
+        if self.options.read_only || edits.is_empty() {
+            return false;
+        }
+        let len = self.editor.buffer().len_chars();
+        edits.sort_by_key(|e| (e.0, e.1));
+        if edits.windows(2).any(|w| w[0].1 > w[1].0) {
+            return false;
+        }
+        let list = edits.into_iter().map(|(a, b, t)| Edit::replace(a.min(len), b.min(len).max(a.min(len)), t)).collect();
+        if self.editor.doc.apply(list, None, EditKind::Other).is_err() {
+            return false;
+        }
+        self.after_edit_command();
+        true
+    }
+
+    /// Set the outline used by Go to Symbol (and later breadcrumbs).
+    pub fn set_symbols(&mut self, symbols: Vec<ViewSymbol>) {
+        self.symbols = symbols;
+    }
+
+    /// Store the outline and open the symbol picker.
+    pub fn show_symbols(&mut self, symbols: Vec<ViewSymbol>) {
+        self.symbols = symbols;
+        if self.symbols.is_empty() {
+            self.notify("No symbols found.");
+        } else {
+            self.open_symbol_picker();
+        }
+    }
+
+    fn open_symbol_picker(&mut self) {
+        let items = self
+            .symbols
+            .iter()
+            .map(|s| PickerItem {
+                label: format!("{}{}", "  ".repeat(s.depth.min(6)), s.name),
+                detail: s.kind.clone(),
+                data: PickerData::Offset(s.start),
+            })
+            .collect();
+        let mut p = Picker::new(PickerMode::Custom, "Go to symbol", items);
+        // start on the symbol the caret is in
+        let caret = self.editor.selections().primary().head;
+        if let Some(i) = self.symbols.iter().rposition(|s| s.start <= caret && caret <= s.end) {
+            p.selected = i;
+            p.scroll = i.saturating_sub(4);
+        }
+        self.picker = Some(p);
+    }
+
+    /// Show a peek panel under the caret line.
+    pub fn show_peek(&mut self, data: PeekData) {
+        let buf = editor_core::Buffer::new(&data.text);
+        let mut hl = data.lang.map_or_else(Highlighter::plain, Highlighter::new);
+        hl.reparse_full(&buf);
+        self.peek = Some(PeekBox { title: data.title, buf, hl, first_line: data.first_line, focus: data.focus });
     }
 
     pub fn drain_events(&mut self) -> Vec<ViewEvent> {
@@ -795,6 +889,20 @@ impl EditorView {
                 _ => {}
             }
         }
+        if self.peek.is_some() {
+            match (key, mods) {
+                (Key::Escape, Mods::NONE) => {
+                    self.peek = None;
+                    return;
+                }
+                (Key::Enter, Mods::NONE) => {
+                    self.peek = None;
+                    self.events.push(ViewEvent::PeekOpen);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if mods == Mods::CTRL && key == Key::Char('v') {
             if !self.options.read_only {
                 self.events.push(ViewEvent::RequestPaste);
@@ -909,6 +1017,65 @@ impl EditorView {
             Action::GotoDefinition => {
                 let offset = self.editor.selections().primary().head;
                 self.events.push(ViewEvent::RequestDefinition { offset });
+            }
+            Action::Rename => {
+                let offset = self.editor.selections().primary().head;
+                if !self.features.rename {
+                    self.notify("Rename needs a language server that supports it.");
+                } else if let Some((a, b)) = word_at(self.editor.buffer(), offset) {
+                    let word = self.editor.buffer().slice_to_string(a..b);
+                    let mut p = Picker::new(PickerMode::Input, "New name", Vec::new());
+                    p.field = TextField::new(&word);
+                    p.hint = "Press Enter to rename, Escape to cancel".into();
+                    self.picker = Some(p);
+                    self.input_for = Some(offset);
+                } else {
+                    self.notify("Put the caret on a symbol to rename it.");
+                }
+            }
+            Action::FindReferences => {
+                let offset = self.editor.selections().primary().head;
+                if self.features.references {
+                    self.events.push(ViewEvent::RequestReferences { offset });
+                } else {
+                    self.notify("Find References needs a language server.");
+                }
+            }
+            Action::PeekDefinition => {
+                let offset = self.editor.selections().primary().head;
+                if self.features.definition {
+                    self.events.push(ViewEvent::RequestPeek { offset });
+                } else {
+                    self.notify("Peek Definition needs a language server.");
+                }
+            }
+            Action::CodeActions => {
+                let s = *self.editor.selections().primary();
+                if self.features.code_actions {
+                    self.events.push(ViewEvent::RequestCodeActions { start: s.start(), end: s.end() });
+                } else {
+                    self.notify("Quick Fix needs a language server.");
+                }
+            }
+            Action::FormatDocument => {
+                if self.options.read_only {
+                    return;
+                }
+                let s = *self.editor.selections().primary();
+                if self.features.format {
+                    self.events.push(ViewEvent::RequestFormat { range: (!s.is_empty()).then(|| (s.start(), s.end())) });
+                } else {
+                    self.notify("Format needs a language server that can format.");
+                }
+            }
+            Action::GotoSymbol => {
+                if !self.symbols.is_empty() {
+                    self.open_symbol_picker();
+                } else if self.features.symbols {
+                    self.events.push(ViewEvent::RequestSymbols);
+                } else {
+                    self.notify("Go to Symbol needs a language server.");
+                }
             }
             Action::Save => self.events.push(ViewEvent::Save),
             Action::NextProblem => self.jump_problem(true),
@@ -1323,6 +1490,19 @@ impl EditorView {
             PickerOutcome::Choose(PickerData::Custom(i)) => {
                 self.picker = None;
                 self.events.push(ViewEvent::PickerChosen(i));
+            }
+            PickerOutcome::Choose(PickerData::Offset(o)) => {
+                self.picker = None;
+                self.jump_to(o.min(self.editor.buffer().len_chars()));
+            }
+            PickerOutcome::Submit(text) => {
+                self.picker = None;
+                if let Some(offset) = self.input_for.take() {
+                    let name = text.trim().to_string();
+                    if !name.is_empty() {
+                        self.events.push(ViewEvent::RequestRename { offset, new_name: name });
+                    }
+                }
             }
             PickerOutcome::Goto(text) => {
                 if let Some(off) = parse_goto(self.editor.buffer(), &text) {

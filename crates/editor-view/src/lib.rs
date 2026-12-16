@@ -18,5 +18,5 @@ pub use glyphs::{BitmapKind, FontMetrics, GlyphBitmap, GlyphCache};
 pub use theme::Theme;
 pub use input::{Action, InputEvent, Key, Mods, MouseButton};
 pub use view::{EditorView, Geometry, LanguageFeatures, ViewEvent, ViewOptions};
-pub use widgets::{CompletionEntry, PickerData, PickerItem, Severity, SignatureInfoView, ViewDiagnostic};
+pub use widgets::{CompletionEntry, PeekData, PickerData, PickerItem, Severity, SignatureInfoView, ViewDiagnostic, ViewSymbol};
 pub use diffview::{DiffMode, DiffView};
