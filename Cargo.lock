@@ -313,6 +313,7 @@ dependencies = [
  "editor-diff",
  "editor-syntax",
  "png",
+ "unicode-width",
 ]
 
 [[package]]

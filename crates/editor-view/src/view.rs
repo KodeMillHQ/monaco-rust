@@ -1,0 +1,1528 @@
+//! `EditorView`: the editor widget. Owns the document, scrolling, folding,
+//! overlays and input handling; `paint` (in `paint.rs`) turns it into a `Frame`.
+
+use crate::fold::{FoldState, compute_folds};
+use crate::glyphs::GlyphCache;
+use crate::input::{Action, InputEvent, Key, Mods, MouseButton, action_table, describe_keys, lookup};
+use crate::theme::Theme;
+use crate::widgets::*;
+use crate::frame::Rect;
+use editor_core::{Assoc, Command, Edit, EditKind, Editor, FindOptions, Motion, Selection, SelectionSet, map_offset, parse_goto, word_at};
+use editor_syntax::{Highlighter, Lang};
+use std::time::{Duration, Instant};
+
+/// Requests the host should act on after feeding events.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ViewEvent {
+    SetClipboard(String),
+    /// The view wants the clipboard text: answer with `EditorView::paste`.
+    RequestPaste,
+    TextChanged,
+    Save,
+    RequestCompletion { offset: usize, trigger: Option<char> },
+    RequestHover { offset: usize },
+    RequestSignatureHelp { offset: usize },
+    RequestDefinition { offset: usize },
+    /// A custom picker row was chosen (index given to `open_picker`).
+    PickerChosen(usize),
+}
+
+#[derive(Clone, Debug)]
+pub struct ViewOptions {
+    pub minimap: bool,
+    pub line_numbers: bool,
+    pub folding: bool,
+    pub indent_guides: bool,
+    pub bracket_highlight: bool,
+    pub word_highlight: bool,
+    pub status_bar: bool,
+    pub read_only: bool,
+    pub cursor_blink: bool,
+    pub font_pt: f32,
+}
+
+impl Default for ViewOptions {
+    fn default() -> Self {
+        Self {
+            minimap: true,
+            line_numbers: true,
+            folding: true,
+            indent_guides: true,
+            bracket_highlight: true,
+            word_highlight: true,
+            status_bar: true,
+            read_only: false,
+            cursor_blink: true,
+            font_pt: 14.0,
+        }
+    }
+}
+
+/// What the attached language server can do (set by the host).
+#[derive(Clone, Debug, Default)]
+pub struct LanguageFeatures {
+    pub completion: bool,
+    pub hover: bool,
+    pub signature: bool,
+    pub definition: bool,
+    pub completion_triggers: Vec<char>,
+    pub signature_triggers: Vec<char>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Editor,
+    Find,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Drag {
+    None,
+    Text { lo: usize, hi: usize, unit: Unit },
+    Gutter { anchor_line: usize },
+    Minimap,
+    VBar { grab: f32 },
+    HBar { grab: f32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unit {
+    Char,
+    Word,
+    Line,
+}
+
+/// Rectangles of the regions of the view, in pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct Geometry {
+    pub gutter: Rect,
+    pub text: Rect,
+    pub minimap: Option<Rect>,
+    pub vbar: Rect,
+    pub hbar: Option<Rect>,
+    pub status: Option<Rect>,
+    pub cell_w: f32,
+    pub line_h: f32,
+    /// x of column 0 of the text (before horizontal scroll).
+    pub text_pad: f32,
+    pub num_x: f32,
+    pub num_w: f32,
+    pub fold_x: f32,
+}
+
+pub struct EditorView {
+    pub editor: Editor,
+    pub glyphs: GlyphCache,
+    pub theme: Theme,
+    pub options: ViewOptions,
+    pub scale: f32,
+    pub width: f32,
+    pub height: f32,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub highlighter: Highlighter,
+    pub lang: Option<Lang>,
+    pub folds: FoldState,
+    pub(crate) fold_anchors: Vec<usize>,
+    pub(crate) derived_version: Option<u64>,
+    pub(crate) max_line_len: usize,
+    pub find: Option<FindWidget>,
+    pub(crate) find_memory: Option<(String, FindOptions)>,
+    pub picker: Option<Picker>,
+    pub completion: Option<CompletionPopup>,
+    pub hover: Option<HoverBox>,
+    pub(crate) hover_pending: Option<(usize, Instant)>,
+    pub(crate) hover_asked: Option<usize>,
+    pub signature: Option<SignatureInfoView>,
+    pub diagnostics: Vec<ViewDiagnostic>,
+    pub focus: Focus,
+    pub window_focused: bool,
+    pub features: LanguageFeatures,
+    pub file_name: String,
+    drag: Drag,
+    drag_base: Option<SelectionSet>,
+    pub(crate) last_click: Option<(Instant, f32, f32, u8)>,
+    pub mouse: Option<(f32, f32)>,
+    pub(crate) now: Instant,
+    pub(crate) blink_epoch: Instant,
+    pub preedit: String,
+    pub(crate) events: Vec<ViewEvent>,
+}
+
+const HOVER_DELAY: Duration = Duration::from_millis(450);
+const DOUBLE_CLICK: Duration = Duration::from_millis(450);
+
+impl EditorView {
+    pub fn new(text: &str, scale: f32, width: f32, height: f32) -> Self {
+        let options = ViewOptions::default();
+        let glyphs = GlyphCache::new(None, (options.font_pt * scale).round());
+        let now = Instant::now();
+        let mut v = Self {
+            editor: Editor::new(text),
+            glyphs,
+            theme: Theme::dark(),
+            options,
+            scale,
+            width,
+            height,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            highlighter: Highlighter::plain(),
+            lang: None,
+            folds: FoldState::default(),
+            fold_anchors: Vec::new(),
+            derived_version: None,
+            max_line_len: 0,
+            find: None,
+            find_memory: None,
+            picker: None,
+            completion: None,
+            hover: None,
+            hover_pending: None,
+            hover_asked: None,
+            signature: None,
+            diagnostics: Vec::new(),
+            focus: Focus::Editor,
+            window_focused: true,
+            features: LanguageFeatures::default(),
+            file_name: "untitled".into(),
+            drag: Drag::None,
+            drag_base: None,
+            last_click: None,
+            mouse: None,
+            now,
+            blink_epoch: now,
+            preedit: String::new(),
+            events: Vec::new(),
+        };
+        v.refresh_derived();
+        v
+    }
+
+    // ---- setup ---------------------------------------------------------------
+
+    pub fn set_language(&mut self, lang: Option<Lang>) {
+        self.lang = lang;
+        self.highlighter = lang.map_or_else(Highlighter::plain, Highlighter::new);
+        self.highlighter.reparse_full(self.editor.buffer());
+        let mut cfg = self.editor.config.language.clone();
+        match lang {
+            Some(l) => {
+                let c = l.comment_tokens();
+                cfg.line_comment = c.line.map(str::to_string);
+                cfg.block_comment = c.block.map(|(a, b)| (a.to_string(), b.to_string()));
+                cfg.auto_close = l.auto_close_pairs().to_vec();
+                cfg.indent_after = l.indent_after().to_vec();
+            }
+            None => cfg = editor_core::LanguageConfig::default(),
+        }
+        self.editor.config.language = cfg;
+    }
+
+    /// Replace the whole document (a new file).
+    pub fn set_text(&mut self, text: &str, lang: Option<Lang>) {
+        let tab = self.editor.config.clone();
+        self.editor = Editor::new(text);
+        self.editor.config = tab;
+        self.diagnostics.clear();
+        self.completion = None;
+        self.hover = None;
+        self.signature = None;
+        self.fold_anchors.clear();
+        self.folds = FoldState::default();
+        self.derived_version = None;
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
+        self.set_language(lang);
+        self.refresh_derived();
+    }
+
+    pub fn set_theme(&mut self, t: Theme) {
+        self.theme = t;
+    }
+
+    pub fn set_size(&mut self, width: f32, height: f32) {
+        self.width = width;
+        self.height = height;
+        self.clamp_scroll();
+    }
+
+    pub fn set_scale(&mut self, scale: f32) {
+        self.scale = scale;
+        self.glyphs.set_font_size((self.options.font_pt * scale).round());
+        self.clamp_scroll();
+    }
+
+    pub fn drain_events(&mut self) -> Vec<ViewEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    // ---- geometry --------------------------------------------------------------
+
+    pub fn geometry(&self) -> Geometry {
+        let m = self.glyphs.metrics();
+        let s = self.scale;
+        let status_h = if self.options.status_bar { (m.line_height * 1.25).round() } else { 0.0 };
+        let body_h = self.height - status_h;
+        let vbar_w = (12.0 * s).round();
+        let minimap_w = if self.options.minimap && self.width > 420.0 * s { (110.0 * s).round() } else { 0.0 };
+        let lines = self.editor.buffer().len_lines();
+        let digits = lines.to_string().len().max(3) as f32;
+        let margin = (10.0 * s).round();
+        let num_w = if self.options.line_numbers { digits * m.cell_width } else { 0.0 };
+        let fold_w = if self.options.folding { (16.0 * s).round() } else { 0.0 };
+        let pad = (6.0 * s).round();
+        let gutter_w = margin + num_w + fold_w + pad;
+        let text_right = self.width - vbar_w - minimap_w;
+        let text_pad = (8.0 * s).round();
+        let overflow_x = self.content_width(&m_cell(m.cell_width), text_pad) > text_right - gutter_w;
+        let hbar_h = if overflow_x { (10.0 * s).round() } else { 0.0 };
+        let text = Rect::new(gutter_w, 0.0, (text_right - gutter_w).max(1.0), (body_h - hbar_h).max(1.0));
+        Geometry {
+            gutter: Rect::new(0.0, 0.0, gutter_w, text.h),
+            text,
+            minimap: (minimap_w > 0.0).then(|| Rect::new(text_right, 0.0, minimap_w, body_h)),
+            vbar: Rect::new(self.width - vbar_w, 0.0, vbar_w, body_h),
+            hbar: overflow_x.then(|| Rect::new(gutter_w, body_h - hbar_h, text.w, hbar_h)),
+            status: (status_h > 0.0).then(|| Rect::new(0.0, body_h, self.width, status_h)),
+            cell_w: m.cell_width,
+            line_h: m.line_height,
+            text_pad,
+            num_x: margin,
+            num_w,
+            fold_x: margin + num_w,
+        }
+    }
+
+    fn content_width(&self, c: &CellW, pad: f32) -> f32 {
+        (self.max_line_len as f32 + 4.0) * c.0 + pad
+    }
+
+    pub fn total_rows(&self) -> usize {
+        self.folds.row_count(self.editor.buffer().len_lines())
+    }
+
+    pub(crate) fn max_scroll_y(&self, g: &Geometry) -> f32 {
+        let rows = self.total_rows() as f32;
+        // Like most editors, let the last line scroll up to the top.
+        (rows - 1.0).max(0.0) * g.line_h
+    }
+
+    pub(crate) fn max_scroll_x(&self, g: &Geometry) -> f32 {
+        (self.content_width(&m_cell(g.cell_w), g.text_pad) - g.text.w).max(0.0)
+    }
+
+    pub fn clamp_scroll(&mut self) {
+        let g = self.geometry();
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y(&g));
+        self.scroll_x = self.scroll_x.clamp(0.0, self.max_scroll_x(&g));
+    }
+
+    pub fn page_rows(&self) -> usize {
+        let g = self.geometry();
+        ((g.text.h / g.line_h).floor() as usize).saturating_sub(1).max(1)
+    }
+
+    /// Row (in shown rows) under pixel `y`.
+    pub fn row_at_y(&self, y: f32) -> usize {
+        let g = self.geometry();
+        let r = ((y - g.text.y + self.scroll_y) / g.line_h).floor().max(0.0) as usize;
+        r.min(self.total_rows().saturating_sub(1))
+    }
+
+    /// Char offset nearest to the pixel position.
+    pub fn offset_at(&self, x: f32, y: f32) -> usize {
+        let g = self.geometry();
+        let buf = self.editor.buffer();
+        let line = self.folds.row_to_line(self.row_at_y(y)).min(buf.len_lines() - 1);
+        let vis = ((x - (g.text.x + g.text_pad - self.scroll_x)) / g.cell_w + 0.5).floor().max(0.0) as usize;
+        buf.line_start(line) + buf.col_for_visual(line, vis, self.editor.config.tab_size)
+    }
+
+    /// Top-left pixel of the cell at `offset` (screen coordinates).
+    pub fn xy_of_offset(&self, offset: usize) -> (f32, f32) {
+        let g = self.geometry();
+        let buf = self.editor.buffer();
+        let p = buf.offset_to_position(offset);
+        let vis = buf.visual_column(p.line, p.col, self.editor.config.tab_size);
+        let row = self.folds.line_to_row(p.line);
+        (g.text.x + g.text_pad - self.scroll_x + vis as f32 * g.cell_w, g.text.y + row as f32 * g.line_h - self.scroll_y)
+    }
+
+    pub fn caret_rect(&self) -> Rect {
+        let g = self.geometry();
+        let (x, y) = self.xy_of_offset(self.editor.selections().primary().head);
+        Rect::new(x, y, g.cell_w, g.line_h)
+    }
+
+    /// Scroll so the primary caret is visible.
+    pub fn reveal_caret(&mut self) {
+        let head = self.editor.selections().primary().head;
+        self.reveal_offset(head);
+    }
+
+    pub fn reveal_offset(&mut self, offset: usize) {
+        let line = self.editor.buffer().offset_to_position(offset).line;
+        if self.folds.reveal(line) {
+            self.sync_fold_anchors();
+        }
+        let g = self.geometry();
+        let p = self.editor.buffer().offset_to_position(offset);
+        let row = self.folds.line_to_row(p.line) as f32;
+        let (top, bottom) = (row * g.line_h, (row + 1.0) * g.line_h);
+        if top < self.scroll_y {
+            self.scroll_y = top;
+        } else if bottom > self.scroll_y + g.text.h {
+            self.scroll_y = bottom - g.text.h;
+        }
+        let vis = self.editor.buffer().visual_column(p.line, p.col, self.editor.config.tab_size) as f32;
+        let x = vis * g.cell_w;
+        let slack = 3.0 * g.cell_w;
+        if x < self.scroll_x {
+            self.scroll_x = (x - slack).max(0.0);
+        } else if x + g.cell_w + g.text_pad > self.scroll_x + g.text.w {
+            self.scroll_x = x + g.cell_w + g.text_pad + slack - g.text.w;
+        }
+        self.clamp_scroll();
+    }
+
+    // ---- derived state -------------------------------------------------------------
+
+    fn refresh_derived(&mut self) {
+        let buf = self.editor.buffer();
+        if self.derived_version == Some(buf.version()) {
+            return;
+        }
+        self.derived_version = Some(buf.version());
+        let lines = buf.len_lines();
+        if lines <= 200_000 {
+            self.max_line_len = (0..lines).map(|l| buf.line_len(l)).max().unwrap_or(0);
+            let ranges = if self.options.folding { compute_folds(buf, self.editor.config.tab_size) } else { Vec::new() };
+            self.folds.set_ranges(ranges);
+            let collapsed: Vec<usize> = self
+                .fold_anchors
+                .iter()
+                .filter_map(|&o| {
+                    let p = buf.offset_to_position(o);
+                    (buf.line_start(p.line) == o).then_some(p.line)
+                })
+                .collect();
+            self.folds.set_collapsed(collapsed);
+            self.sync_fold_anchors();
+        } else {
+            // Too big to scan: the width grows as long lines scroll into view.
+            self.folds.set_ranges(Vec::new());
+        }
+        if let Some(f) = self.find.as_mut() {
+            f.session.refresh(self.editor.buffer());
+        }
+    }
+
+    /// For documents too large to scan, widen the content to the longest line
+    /// that has been on screen so far.
+    pub(crate) fn grow_max_line_len(&mut self) {
+        let buf = self.editor.buffer();
+        if buf.len_lines() <= 200_000 {
+            return;
+        }
+        let g = self.geometry();
+        let first = self.folds.row_to_line((self.scroll_y / g.line_h) as usize);
+        let last = (first + (g.text.h / g.line_h) as usize + 2).min(buf.len_lines());
+        let longest = (first..last).map(|l| buf.line_len(l)).max().unwrap_or(0);
+        self.max_line_len = self.max_line_len.max(longest);
+    }
+
+    fn sync_fold_anchors(&mut self) {
+        let buf = self.editor.buffer();
+        self.fold_anchors = self.folds.collapsed_starts().iter().map(|&l| buf.line_start(l)).collect();
+    }
+
+    /// Bring parser, diagnostics, folds and popups up to date after the text
+    /// or the selections changed.
+    fn after_change(&mut self) {
+        let changes = self.editor.doc.take_changes();
+        if !changes.is_empty() {
+            let byte_edits: Vec<_> = changes.iter().flat_map(|c| c.byte_edits.iter().copied()).collect();
+            self.highlighter.reparse(self.editor.buffer(), &byte_edits);
+            for c in &changes {
+                for d in &mut self.diagnostics {
+                    d.start = map_offset(&c.edits, d.start, Assoc::After);
+                    d.end = map_offset(&c.edits, d.end, Assoc::Before).max(d.start);
+                }
+                for a in &mut self.fold_anchors {
+                    *a = map_offset(&c.edits, *a, Assoc::Before);
+                }
+            }
+            self.hover = None;
+            self.hover_pending = None;
+            self.derived_version = None;
+            self.events.push(ViewEvent::TextChanged);
+        }
+        self.refresh_derived();
+        self.sync_completion();
+        self.blink_epoch = self.now;
+    }
+
+    fn sync_completion(&mut self) {
+        let Some(p) = self.completion.as_mut() else { return };
+        let buf = self.editor.buffer();
+        let caret = self.editor.selections().primary().head;
+        if caret < p.anchor || self.editor.selections().is_multi() {
+            self.completion = None;
+            return;
+        }
+        let typed = buf.slice_to_string(p.anchor..caret);
+        if !typed.chars().all(editor_core::motion::is_word_char) {
+            self.completion = None;
+            return;
+        }
+        p.filter(&typed);
+        if p.shown.is_empty() {
+            self.completion = None;
+        }
+    }
+
+    // ---- time --------------------------------------------------------------------------
+
+    /// Advance the clock. Returns true if something needs repainting soon
+    /// (blinking caret, pending hover).
+    pub fn tick(&mut self, now: Instant) -> bool {
+        self.now = now;
+        if let Some((off, since)) = self.hover_pending {
+            if now.duration_since(since) >= HOVER_DELAY {
+                self.hover_pending = None;
+                self.resolve_hover(off);
+            }
+        }
+        self.options.cursor_blink && self.window_focused || self.hover_pending.is_some()
+    }
+
+    /// Whether the minimap slider should be drawn (Monaco: on mouse-over or while dragging).
+    pub(crate) fn minimap_slider_visible(&self, g: &Geometry) -> bool {
+        matches!(self.drag, Drag::Minimap) || g.minimap.is_some_and(|m| self.mouse.is_some_and(|(x, y)| m.contains(x, y)))
+    }
+
+    pub fn cursor_visible(&self) -> bool {
+        if !self.window_focused {
+            return false;
+        }
+        if !self.options.cursor_blink {
+            return true;
+        }
+        let ms = self.now.duration_since(self.blink_epoch).as_millis();
+        (ms / 530) % 2 == 0
+    }
+
+    fn resolve_hover(&mut self, offset: usize) {
+        let msgs: Vec<String> = self
+            .diagnostics
+            .iter()
+            .filter(|d| d.start <= offset && offset < d.end.max(d.start + 1))
+            .map(|d| if d.source.is_empty() { d.message.clone() } else { format!("{} [{}]", d.message, d.source) })
+            .collect();
+        if !msgs.is_empty() {
+            self.hover = Some(HoverBox { text: msgs.join("\n"), offset });
+        }
+        if self.features.hover && self.hover_asked != Some(offset) && word_at(self.editor.buffer(), offset).is_some() {
+            self.hover_asked = Some(offset);
+            self.events.push(ViewEvent::RequestHover { offset });
+        }
+    }
+
+    // ---- host answers --------------------------------------------------------------------
+
+    pub fn set_diagnostics(&mut self, d: Vec<ViewDiagnostic>) {
+        self.diagnostics = d;
+    }
+
+    pub fn set_hover_text(&mut self, offset: usize, text: Option<String>) {
+        if self.hover_asked != Some(offset) {
+            return;
+        }
+        match (text, self.hover.take()) {
+            (Some(t), Some(mut h)) if h.offset == offset => {
+                h.text = format!("{}\n\n{}", h.text, t);
+                self.hover = Some(h);
+            }
+            (Some(t), _) if !t.trim().is_empty() => self.hover = Some(HoverBox { text: t, offset }),
+            (_, prev) => self.hover = prev,
+        }
+    }
+
+    pub fn set_completions(&mut self, items: Vec<CompletionEntry>) {
+        let buf = self.editor.buffer();
+        let caret = self.editor.selections().primary().head;
+        let anchor = caret - buf.chars_backward(caret).take_while(|&c| editor_core::motion::is_word_char(c)).count();
+        if items.is_empty() {
+            self.completion = None;
+            return;
+        }
+        let mut p = CompletionPopup::new(anchor, items);
+        p.filter(&buf.slice_to_string(anchor..caret));
+        self.completion = (!p.shown.is_empty()).then_some(p);
+    }
+
+    pub fn set_signature(&mut self, s: Option<SignatureInfoView>) {
+        self.signature = s;
+    }
+
+    /// Open a host-supplied picker (quick open, symbols).
+    pub fn open_picker(&mut self, prompt: &str, items: Vec<PickerItem>) {
+        self.picker = Some(Picker::new(PickerMode::Custom, prompt, items));
+    }
+
+    /// Clipboard text arrived (answer to `ViewEvent::RequestPaste`).
+    pub fn paste(&mut self, text: &str) {
+        if let Some(p) = self.picker.as_mut() {
+            p.text_input(text);
+        } else if self.focus == Focus::Find && self.find.is_some() {
+            self.find_text_input(text);
+        } else if !self.options.read_only {
+            self.editor.execute(Command::Paste(text.to_string()));
+            self.after_edit_command();
+        }
+    }
+
+    // ---- input ----------------------------------------------------------------------------
+
+    /// Feed one event. Returns true if the view needs repainting.
+    pub fn handle(&mut self, ev: InputEvent) -> bool {
+        match ev {
+            InputEvent::Key { key, mods } => self.on_key(key, mods),
+            InputEvent::Text(s) => self.on_text(&s),
+            InputEvent::Preedit(s) => self.preedit = s,
+            InputEvent::MouseDown { x, y, button, mods } => self.on_mouse_down(x, y, button, mods),
+            InputEvent::MouseUp { .. } => self.drag = Drag::None,
+            InputEvent::MouseMove { x, y, mods } => self.on_mouse_move(x, y, mods),
+            InputEvent::Wheel { dx, dy, mods } => self.on_wheel(dx, dy, mods),
+            InputEvent::MouseLeave => {
+                self.mouse = None;
+                self.hover_pending = None;
+            }
+            InputEvent::Resize { width, height } => self.set_size(width, height),
+            InputEvent::Focus(f) => {
+                self.window_focused = f;
+                self.blink_epoch = self.now;
+            }
+        }
+        true
+    }
+
+    fn on_text(&mut self, s: &str) {
+        self.preedit.clear();
+        if let Some(p) = self.picker.as_mut() {
+            p.text_input(s);
+            return;
+        }
+        if self.focus == Focus::Find && self.find.is_some() {
+            self.find_text_input(s);
+            return;
+        }
+        if self.options.read_only {
+            return;
+        }
+        self.hover = None;
+        self.editor.execute(Command::Type(s.to_string()));
+        self.after_edit_command();
+        let mut it = s.chars();
+        if let (Some(c), None) = (it.next(), it.next()) {
+            self.after_typed_char(c);
+        }
+    }
+
+    fn after_typed_char(&mut self, c: char) {
+        let caret = self.editor.selections().primary().head;
+        if self.signature.is_some() && c == ')' {
+            self.signature = None;
+        }
+        if self.features.signature && self.features.signature_triggers.contains(&c) {
+            self.events.push(ViewEvent::RequestSignatureHelp { offset: caret });
+        }
+        if self.completion.is_none() && self.features.completion && !self.editor.selections().is_multi() {
+            if self.features.completion_triggers.contains(&c) {
+                self.events.push(ViewEvent::RequestCompletion { offset: caret, trigger: Some(c) });
+            } else if editor_core::motion::is_word_char(c) {
+                self.events.push(ViewEvent::RequestCompletion { offset: caret, trigger: None });
+            }
+        }
+    }
+
+    fn after_edit_command(&mut self) {
+        self.after_change();
+        self.reveal_caret();
+    }
+
+    fn on_key(&mut self, key: Key, mods: Mods) {
+        self.preedit.clear();
+        // Modal picker first.
+        if self.picker.is_some() {
+            self.picker_key(key, mods);
+            return;
+        }
+        if self.focus == Focus::Find && self.find.is_some() && self.find_key(key, mods) {
+            return;
+        }
+        if self.completion.is_some() {
+            let visible = 8;
+            match (key, mods) {
+                (Key::Up, Mods::NONE) => {
+                    self.completion.as_mut().unwrap().move_selection(-1, visible);
+                    return;
+                }
+                (Key::Down, Mods::NONE) => {
+                    self.completion.as_mut().unwrap().move_selection(1, visible);
+                    return;
+                }
+                (Key::Enter, Mods::NONE) | (Key::Tab, Mods::NONE) => {
+                    self.accept_completion();
+                    return;
+                }
+                (Key::Escape, Mods::NONE) => {
+                    self.completion = None;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if mods == Mods::CTRL && key == Key::Char('v') {
+            if !self.options.read_only {
+                self.events.push(ViewEvent::RequestPaste);
+            }
+            return;
+        }
+        let table = action_table(self.page_rows());
+        if let Some(a) = lookup(&table, key, mods) {
+            self.run_action(a);
+        }
+    }
+
+    fn accept_completion(&mut self) {
+        let Some(p) = self.completion.take() else { return };
+        let Some(item) = p.current().cloned() else { return };
+        let caret = self.editor.selections().primary().head;
+        let (start, end) = item.replace.unwrap_or((p.anchor, caret));
+        let end = end.max(caret.min(end.max(start)));
+        let n = item.insert_text.chars().count();
+        let sel = SelectionSet::single(Selection::caret(start + n));
+        let _ = self.editor.doc.apply(vec![Edit::replace(start, end, item.insert_text)], Some(sel), EditKind::Other);
+        self.after_edit_command();
+    }
+
+    pub fn run_action(&mut self, a: Action) {
+        self.hover = None;
+        match a {
+            Action::Edit(cmd) => {
+                let mutating = !matches!(cmd, Command::Move { .. } | Command::SelectAll | Command::SelectLine | Command::Copy | Command::AddCursorAbove | Command::AddCursorBelow | Command::AddNextOccurrence | Command::SelectAllOccurrences | Command::CursorsAtLineEnds | Command::CollapseCursors);
+                if mutating && self.options.read_only && !matches!(cmd, Command::Undo | Command::Redo) {
+                    return;
+                }
+                if matches!(cmd, Command::Cut) && self.options.read_only {
+                    return;
+                }
+                let out = self.editor.execute(cmd.clone());
+                if let Some(t) = out.clipboard {
+                    self.events.push(ViewEvent::SetClipboard(t));
+                }
+                self.after_edit_command();
+                if matches!(cmd, Command::Newline) {
+                    self.signature = None;
+                }
+            }
+            Action::Find => self.open_find(false),
+            Action::Replace => self.open_find(true),
+            Action::FindNext => self.find_step(true),
+            Action::FindPrevious => self.find_step(false),
+            Action::GotoLine => {
+                let buf = self.editor.buffer();
+                let cur = buf.offset_to_position(self.editor.selections().primary().head).line + 1;
+                let mut p = Picker::new(PickerMode::GotoLine, "Go to line", Vec::new());
+                p.hint = format!("Type a line number between 1 and {} to navigate to (current: {})", buf.len_lines(), cur);
+                self.picker = Some(p);
+            }
+            Action::CommandPalette => self.open_palette(),
+            Action::Fold => self.fold_at_caret(true),
+            Action::Unfold => self.fold_at_caret(false),
+            Action::ToggleFold => {
+                let line = self.caret_line();
+                match self.folds.innermost_at(line) {
+                    Some(r) if self.folds.is_collapsed(r.start) => self.fold_at_caret(false),
+                    _ => self.fold_at_caret(true),
+                }
+            }
+            Action::FoldAll => {
+                self.folds.fold_all();
+                self.sync_fold_anchors();
+                self.keep_caret_visible_after_fold();
+            }
+            Action::UnfoldAll => {
+                self.folds.unfold_all();
+                self.sync_fold_anchors();
+            }
+            Action::GotoBracket => self.goto_bracket(),
+            Action::ToggleMinimap => self.options.minimap = !self.options.minimap,
+            Action::ToggleIndentGuides => self.options.indent_guides = !self.options.indent_guides,
+            Action::ToggleLineNumbers => self.options.line_numbers = !self.options.line_numbers,
+            Action::ZoomIn => self.zoom(1.0),
+            Action::ZoomOut => self.zoom(-1.0),
+            Action::ZoomReset => {
+                self.options.font_pt = 14.0;
+                self.set_scale(self.scale);
+            }
+            Action::ToggleTheme => self.theme = if self.theme.dark { Theme::light() } else { Theme::dark() },
+            Action::TriggerSuggest => {
+                let offset = self.editor.selections().primary().head;
+                self.events.push(ViewEvent::RequestCompletion { offset, trigger: None });
+            }
+            Action::TriggerSignatureHelp => {
+                let offset = self.editor.selections().primary().head;
+                self.events.push(ViewEvent::RequestSignatureHelp { offset });
+            }
+            Action::ShowHover => {
+                let offset = self.editor.selections().primary().head;
+                self.hover_asked = None;
+                self.resolve_hover(offset);
+                if self.hover.is_none() && !self.features.hover {
+                    self.hover = Some(HoverBox { text: "No hover information available.".into(), offset });
+                }
+            }
+            Action::GotoDefinition => {
+                let offset = self.editor.selections().primary().head;
+                self.events.push(ViewEvent::RequestDefinition { offset });
+            }
+            Action::Save => self.events.push(ViewEvent::Save),
+            Action::NextProblem => self.jump_problem(true),
+            Action::PreviousProblem => self.jump_problem(false),
+            Action::ScrollLineUp => {
+                let g = self.geometry();
+                self.scroll_y -= g.line_h;
+                self.clamp_scroll();
+            }
+            Action::ScrollLineDown => {
+                let g = self.geometry();
+                self.scroll_y += g.line_h;
+                self.clamp_scroll();
+            }
+            Action::ScrollPageUp | Action::ScrollPageDown => {}
+            Action::Escape => {
+                if self.signature.is_some() {
+                    self.signature = None;
+                } else if self.find.is_some() {
+                    self.close_find();
+                } else {
+                    self.run_action(Action::Edit(Command::CollapseCursors));
+                }
+            }
+        }
+    }
+
+    fn caret_line(&self) -> usize {
+        self.editor.buffer().offset_to_position(self.editor.selections().primary().head).line
+    }
+
+    fn zoom(&mut self, d: f32) {
+        self.options.font_pt = (self.options.font_pt + d).clamp(8.0, 40.0);
+        self.glyphs.set_font_size((self.options.font_pt * self.scale).round());
+        self.clamp_scroll();
+        self.reveal_caret();
+    }
+
+    fn jump_problem(&mut self, forward: bool) {
+        if self.diagnostics.is_empty() {
+            return;
+        }
+        let mut starts: Vec<usize> = self.diagnostics.iter().map(|d| d.start).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let caret = self.editor.selections().primary().head;
+        let target = if forward {
+            starts.iter().copied().find(|&s| s > caret).unwrap_or(starts[0])
+        } else {
+            starts.iter().rev().copied().find(|&s| s < caret).unwrap_or(*starts.last().unwrap())
+        };
+        self.editor.set_selections(SelectionSet::single(Selection::caret(target)));
+        self.reveal_offset(target);
+        self.resolve_hover(target);
+    }
+
+    fn goto_bracket(&mut self) {
+        let caret = self.editor.selections().primary().head;
+        let partner = self
+            .bracket_pair(caret)
+            .map(|(a, b)| if a == caret || a + 1 == caret && caret != b { b } else { a });
+        if let Some(p) = partner {
+            self.editor.set_selections(SelectionSet::single(Selection::caret(p)));
+            self.reveal_offset(p);
+        }
+    }
+
+    /// Matching bracket pair next to `caret` (tree-aware when a grammar is loaded).
+    pub fn bracket_pair(&self, caret: usize) -> Option<(usize, usize)> {
+        let buf = self.editor.buffer();
+        if self.lang.is_some() {
+            for at in [Some(caret), caret.checked_sub(1)].into_iter().flatten() {
+                if let Some(m) = self.highlighter.bracket_match(buf, at) {
+                    return Some(m);
+                }
+            }
+            return None;
+        }
+        editor_core::find_matching_bracket(buf, caret, &[('(', ')'), ('[', ']'), ('{', '}')], 20_000)
+    }
+
+    // ---- folding --------------------------------------------------------------------------
+
+    fn fold_at_caret(&mut self, fold: bool) {
+        let line = self.caret_line();
+        let target = if fold {
+            // Fold the innermost region that is not folded yet, going outward.
+            let mut best = None;
+            for r in self.folds.ranges() {
+                if r.start <= line && line <= r.end && !self.folds.is_collapsed(r.start) {
+                    if best.is_none_or(|b: crate::fold::FoldRange| r.end - r.start < b.end - b.start) {
+                        best = Some(*r);
+                    }
+                }
+            }
+            best.map(|r| r.start)
+        } else {
+            self.folds
+                .ranges()
+                .iter()
+                .filter(|r| r.start <= line && line <= r.end && self.folds.is_collapsed(r.start))
+                .min_by_key(|r| r.end - r.start)
+                .map(|r| r.start)
+        };
+        if let Some(start) = target {
+            self.folds.toggle(start);
+            self.sync_fold_anchors();
+            if fold {
+                self.keep_caret_visible_after_fold();
+            }
+        }
+    }
+
+    fn keep_caret_visible_after_fold(&mut self) {
+        // A caret inside folded text moves to the end of the fold header line.
+        let buf = self.editor.buffer();
+        let sel = self.editor.selections().map(|s| {
+            let line = buf.offset_to_position(s.head).line;
+            if self.folds.is_hidden(line) {
+                let row = self.folds.line_to_row(line);
+                let header = self.folds.row_to_line(row);
+                Selection::caret(buf.line_end(header))
+            } else {
+                *s
+            }
+        });
+        self.editor.set_selections(sel);
+        self.clamp_scroll();
+    }
+
+    // ---- find -------------------------------------------------------------------------------
+
+    fn open_find(&mut self, replace: bool) {
+        let sel = self.editor.selections().primary();
+        let buf = self.editor.buffer();
+        let selected = (!sel.is_empty() && buf.offset_to_position(sel.start()).line == buf.offset_to_position(sel.end()).line)
+            .then(|| buf.slice_to_string(sel.start()..sel.end()))
+            .or_else(|| word_at(buf, sel.head).map(|(a, b)| buf.slice_to_string(a..b)));
+        match self.find.as_mut() {
+            Some(f) => {
+                if let Some(t) = selected {
+                    f.find.set_text(&t);
+                    f.session.set_query(&t);
+                }
+                f.show_replace |= replace;
+                f.focus = if replace && f.show_replace && !f.find.text().is_empty() { FindFocus::Replace } else { FindFocus::Find };
+                f.field_mut().select_all();
+            }
+            None => {
+                let (q, opts) = self.find_memory.clone().unwrap_or((String::new(), FindOptions::default()));
+                let q = selected.unwrap_or(q);
+                let mut w = FindWidget::new(&q, replace);
+                w.session.set_options(opts);
+                if replace && !q.is_empty() {
+                    w.focus = FindFocus::Replace;
+                }
+                self.find = Some(w);
+            }
+        }
+        self.focus = Focus::Find;
+        self.derived_version = None;
+        self.refresh_derived();
+        // Select the first match at or after the caret, like typing in the box.
+        self.find_jump_from_caret();
+    }
+
+    fn close_find(&mut self) {
+        if let Some(f) = self.find.take() {
+            self.find_memory = Some((f.find.text(), f.options()));
+        }
+        self.focus = Focus::Editor;
+    }
+
+    fn find_jump_from_caret(&mut self) {
+        let from = self.editor.selections().primary().start();
+        let Some(f) = self.find.as_mut() else { return };
+        f.session.refresh(self.editor.buffer());
+        if let Some(m) = f.session.next(from) {
+            f.current = f.session.matches().iter().position(|x| *x == m);
+            self.editor.set_selections(SelectionSet::single(Selection::new(m.start, m.end)));
+            self.reveal_offset(m.start);
+        } else {
+            f.current = None;
+        }
+    }
+
+    fn find_step(&mut self, forward: bool) {
+        if self.find.is_none() {
+            self.open_find(false);
+        }
+        let sel = *self.editor.selections().primary();
+        let Some(f) = self.find.as_mut() else { return };
+        f.session.refresh(self.editor.buffer());
+        let m = if forward { f.session.next(sel.end().max(sel.start() + usize::from(sel.is_empty()))) } else { f.session.prev(sel.start()) };
+        let m = if forward && sel.is_empty() { f.session.next(sel.head) } else { m };
+        if let Some(m) = m {
+            f.current = f.session.matches().iter().position(|x| *x == m);
+            self.editor.set_selections(SelectionSet::single(Selection::new(m.start, m.end)));
+            self.reveal_offset(m.start);
+        }
+    }
+
+    fn find_text_input(&mut self, s: &str) {
+        let Some(f) = self.find.as_mut() else { return };
+        let changed = f.field_mut().insert_text(s);
+        let focus = f.focus;
+        if changed && focus == FindFocus::Find {
+            let q = f.find.text();
+            f.session.set_query(&q);
+            f.current = None;
+            self.find_jump_from_caret();
+        }
+    }
+
+    /// Returns true when the key was consumed by the find widget.
+    fn find_key(&mut self, key: Key, mods: Mods) -> bool {
+        let Some(f) = self.find.as_mut() else { return false };
+        // option toggles
+        if mods == Mods::ALT {
+            match key {
+                Key::Char('c') => f.toggle_case(),
+                Key::Char('w') => f.toggle_word(),
+                Key::Char('r') => f.toggle_regex(),
+                _ => return false,
+            }
+            self.derived_version = None;
+            self.refresh_derived();
+            self.find_jump_from_caret();
+            return true;
+        }
+        if mods == Mods::CTRL_ALT && key == Key::Enter {
+            self.replace_all();
+            return true;
+        }
+        let r = f.field_mut().key(key, mods);
+        match r {
+            FieldKey::Ignored => false,
+            FieldKey::Handled => true,
+            FieldKey::Changed => {
+                if f.focus == FindFocus::Find {
+                    let q = f.find.text();
+                    f.session.set_query(&q);
+                    f.current = None;
+                    self.find_jump_from_caret();
+                }
+                true
+            }
+            FieldKey::Enter { shift } => {
+                if f.focus == FindFocus::Replace {
+                    self.replace_one();
+                } else {
+                    self.find_step(!shift);
+                }
+                true
+            }
+            FieldKey::Escape => {
+                self.close_find();
+                true
+            }
+            FieldKey::Tab { shift } => {
+                let _ = shift;
+                if f.show_replace {
+                    f.focus = if f.focus == FindFocus::Find { FindFocus::Replace } else { FindFocus::Find };
+                    f.field_mut().select_all();
+                    true
+                } else {
+                    false
+                }
+            }
+            FieldKey::Clipboard(t) => {
+                self.events.push(ViewEvent::SetClipboard(t));
+                true
+            }
+            FieldKey::RequestPaste => {
+                self.events.push(ViewEvent::RequestPaste);
+                true
+            }
+        }
+    }
+
+    pub fn replace_one(&mut self) {
+        if self.options.read_only {
+            return;
+        }
+        let Some(f) = self.find.as_mut() else { return };
+        f.session.refresh(self.editor.buffer());
+        let Some(matcher) = f.session.matcher().cloned() else { return };
+        let template = f.replace.text();
+        let sel = *self.editor.selections().primary();
+        // Replace the selected match if the selection is one; else find next first.
+        let cur = f.session.matches().iter().find(|m| m.start == sel.start() && m.end == sel.end()).cloned();
+        match cur {
+            Some(m) => {
+                let edits = matcher.replace_edits(self.editor.buffer(), &template, Some(m.clone()));
+                let after = edits.first().map_or(m.end, |e| e.start + e.text.chars().count());
+                let _ = self.editor.doc.apply(edits, Some(SelectionSet::single(Selection::caret(after))), EditKind::Other);
+                self.after_change();
+                self.find_step(true);
+            }
+            None => self.find_step(true),
+        }
+    }
+
+    pub fn replace_all(&mut self) {
+        if self.options.read_only {
+            return;
+        }
+        let Some(f) = self.find.as_mut() else { return };
+        f.session.refresh(self.editor.buffer());
+        let Some(matcher) = f.session.matcher().cloned() else { return };
+        let edits = matcher.replace_edits(self.editor.buffer(), &f.replace.text(), None);
+        if edits.is_empty() {
+            return;
+        }
+        let sel = self.editor.selections().clone();
+        let keep = sel.mapped_through(&edits);
+        let _ = self.editor.doc.apply(edits, Some(keep), EditKind::Other);
+        self.after_change();
+    }
+
+    // ---- palette ------------------------------------------------------------------------------
+
+    fn open_palette(&mut self) {
+        let table = action_table(self.page_rows());
+        let items: Vec<PickerItem> = table
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| !matches!(a.action, Action::Escape))
+            // Rows that only exist to give a second key to an action are not listed twice.
+            .filter(|(_, a)| !a.label.contains('('))
+            .map(|(_, a)| PickerItem {
+                label: a.label.to_string(),
+                detail: a.keys.map(|(k, m)| describe_keys(k, m)).unwrap_or_default(),
+                data: PickerData::Run(a.action.clone()),
+            })
+            .collect();
+        self.picker = Some(Picker::new(PickerMode::Commands, "Type the name of a command to run", items));
+    }
+
+    fn picker_key(&mut self, key: Key, mods: Mods) {
+        let rows = 10;
+        let Some(p) = self.picker.as_mut() else { return };
+        match p.key(key, mods, rows) {
+            PickerOutcome::None => {}
+            PickerOutcome::Close => self.picker = None,
+            PickerOutcome::Choose(PickerData::Run(a)) => {
+                self.picker = None;
+                self.run_action(a);
+            }
+            PickerOutcome::Choose(PickerData::Line(l)) => {
+                self.picker = None;
+                let off = self.editor.buffer().line_start(l);
+                self.jump_to(off);
+            }
+            PickerOutcome::Choose(PickerData::Custom(i)) => {
+                self.picker = None;
+                self.events.push(ViewEvent::PickerChosen(i));
+            }
+            PickerOutcome::Goto(text) => {
+                if let Some(off) = parse_goto(self.editor.buffer(), &text) {
+                    self.picker = None;
+                    self.jump_to(off);
+                }
+            }
+            PickerOutcome::Clipboard(t) => self.events.push(ViewEvent::SetClipboard(t)),
+            PickerOutcome::RequestPaste => self.events.push(ViewEvent::RequestPaste),
+        }
+    }
+
+    /// Move the caret to `offset` and scroll it into view, centered if far away.
+    pub fn jump_to(&mut self, offset: usize) {
+        self.editor.set_selections(SelectionSet::single(Selection::caret(offset)));
+        let line = self.editor.buffer().offset_to_position(offset).line;
+        if self.folds.reveal(line) {
+            self.sync_fold_anchors();
+        }
+        let g = self.geometry();
+        let row = self.folds.line_to_row(line) as f32;
+        let (top, bottom) = (row * g.line_h, (row + 1.0) * g.line_h);
+        if top < self.scroll_y || bottom > self.scroll_y + g.text.h {
+            self.scroll_y = (top - g.text.h / 2.0 + g.line_h / 2.0).max(0.0);
+        }
+        self.clamp_scroll();
+        self.reveal_caret();
+        self.focus = Focus::Editor;
+    }
+
+    // ---- mouse ------------------------------------------------------------------------------------
+
+    fn on_wheel(&mut self, dx: f32, dy: f32, mods: Mods) {
+        if mods.ctrl {
+            self.zoom(if dy < 0.0 { 1.0 } else { -1.0 });
+            return;
+        }
+        let (dx, dy) = if mods.shift && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
+        self.scroll_y += dy;
+        self.scroll_x += dx;
+        self.hover = None;
+        self.hover_pending = None;
+        self.clamp_scroll();
+    }
+
+    fn on_mouse_move(&mut self, x: f32, y: f32, _mods: Mods) {
+        self.mouse = Some((x, y));
+        let g = self.geometry();
+        match self.drag {
+            Drag::Text { lo, hi, unit } => {
+                // Dragging past an edge scrolls.
+                if y < g.text.y {
+                    self.scroll_y -= (g.text.y - y).min(g.line_h * 2.0) * 0.5 + 1.0;
+                } else if y > g.text.bottom() {
+                    self.scroll_y += (y - g.text.bottom()).min(g.line_h * 2.0) * 0.5 + 1.0;
+                }
+                self.clamp_scroll();
+                let off = self.offset_at(x, y.clamp(g.text.y, g.text.bottom() - 1.0));
+                let (a, b) = self.unit_range(off, unit);
+                let sel = if off < lo { Selection::new(hi, a) } else { Selection::new(lo, b) };
+                let set = match &self.drag_base {
+                    Some(base) => base.with_added(sel),
+                    None => SelectionSet::single(sel),
+                };
+                self.editor.set_selections(set);
+                return;
+            }
+            Drag::Gutter { anchor_line } => {
+                let buf = self.editor.buffer();
+                let line = self.folds.row_to_line(self.row_at_y(y)).min(buf.len_lines() - 1);
+                let (a, b) = (anchor_line.min(line), anchor_line.max(line));
+                let start = buf.line_start(a);
+                let end = buf.line_end_with_break(b);
+                self.editor.set_selections(SelectionSet::single(if line < anchor_line { Selection::new(end, start) } else { Selection::new(start, end) }));
+                return;
+            }
+            Drag::Minimap => {
+                self.scroll_to_minimap_y(y);
+                return;
+            }
+            Drag::VBar { grab } => {
+                let (track, thumb) = self.vbar_metrics();
+                let range = (track - thumb).max(1.0);
+                let ratio = ((y - g.vbar.y - grab) / range).clamp(0.0, 1.0);
+                self.scroll_y = ratio * self.max_scroll_y(&g);
+                self.clamp_scroll();
+                return;
+            }
+            Drag::HBar { grab } => {
+                let (track, thumb) = self.hbar_metrics();
+                let range = (track - thumb).max(1.0);
+                let ratio = ((x - g.text.x - grab) / range).clamp(0.0, 1.0);
+                self.scroll_x = ratio * self.max_scroll_x(&g);
+                self.clamp_scroll();
+                return;
+            }
+            Drag::None => {}
+        }
+        // Hover tracking over text.
+        if g.text.contains(x, y) && self.picker.is_none() {
+            let off = self.offset_at(x, y);
+            let key = word_at(self.editor.buffer(), off).map_or(off, |w| w.0);
+            let same = self.hover.as_ref().is_some_and(|h| word_at(self.editor.buffer(), h.offset).map_or(h.offset, |w| w.0) == key)
+                || self.hover_pending.is_some_and(|(o, _)| word_at(self.editor.buffer(), o).map_or(o, |w| w.0) == key);
+            if !same {
+                self.hover = None;
+                self.hover_asked = None;
+                self.hover_pending = Some((off, self.now));
+            }
+        } else {
+            self.hover_pending = None;
+            if self.hover.is_some() && !g.text.contains(x, y) {
+                self.hover = None;
+            }
+        }
+    }
+
+    fn unit_range(&self, off: usize, unit: Unit) -> (usize, usize) {
+        let buf = self.editor.buffer();
+        match unit {
+            Unit::Char => (off, off),
+            Unit::Word => word_at(buf, off).unwrap_or((off, off)),
+            Unit::Line => {
+                let l = buf.offset_to_position(off).line;
+                (buf.line_start(l), buf.line_end_with_break(l))
+            }
+        }
+    }
+
+    pub fn vbar_metrics(&self) -> (f32, f32) {
+        let g = self.geometry();
+        let content = self.max_scroll_y(&g) + g.text.h;
+        let track = g.vbar.h;
+        let thumb = (track * g.text.h / content.max(1.0)).clamp(20.0 * self.scale, track);
+        (track, thumb)
+    }
+
+    pub fn hbar_metrics(&self) -> (f32, f32) {
+        let g = self.geometry();
+        let content = self.max_scroll_x(&g) + g.text.w;
+        let track = g.text.w;
+        let thumb = (track * g.text.w / content.max(1.0)).clamp(20.0 * self.scale, track);
+        (track, thumb)
+    }
+
+    /// Scroll position of the minimap's drawn content, in minimap pixels.
+    pub fn minimap_offset(&self, g: &Geometry) -> f32 {
+        let Some(m) = g.minimap else { return 0.0 };
+        let content = self.total_rows() as f32 * self.minimap_line_h();
+        let max = self.max_scroll_y(g).max(1.0);
+        if content <= m.h { 0.0 } else { (self.scroll_y / max) * (content - m.h) }
+    }
+
+    pub fn minimap_line_h(&self) -> f32 {
+        (2.0 * self.scale).max(2.0)
+    }
+
+    fn scroll_to_minimap_y(&mut self, y: f32) {
+        let g = self.geometry();
+        let off = self.minimap_offset(&g);
+        let row = (y + off) / self.minimap_line_h();
+        self.scroll_y = row * g.line_h - g.text.h / 2.0;
+        self.clamp_scroll();
+    }
+
+    fn on_mouse_down(&mut self, x: f32, y: f32, button: MouseButton, mods: Mods) {
+        self.hover = None;
+        self.hover_pending = None;
+        if let Some(handled) = self.overlay_click(x, y, button) {
+            if handled {
+                return;
+            }
+        }
+        if self.completion.is_some() {
+            self.completion = None;
+        }
+        let g = self.geometry();
+        if button != MouseButton::Left {
+            if button == MouseButton::Right && g.text.contains(x, y) {
+                let off = self.offset_at(x, y);
+                let sel = self.editor.selections().iter().any(|s| s.contains(off) && !s.is_empty());
+                if !sel {
+                    self.editor.set_selections(SelectionSet::single(Selection::caret(off)));
+                }
+            }
+            return;
+        }
+        // scrollbars and minimap
+        if g.vbar.contains(x, y) {
+            let (_, thumb) = self.vbar_metrics();
+            let range = (g.vbar.h - thumb).max(1.0);
+            let top = g.vbar.y + (self.scroll_y / self.max_scroll_y(&g).max(1.0)) * range;
+            if y >= top && y <= top + thumb {
+                self.drag = Drag::VBar { grab: y - top };
+            } else {
+                self.scroll_y += if y < top { -g.text.h } else { g.text.h };
+                self.clamp_scroll();
+            }
+            return;
+        }
+        if g.hbar.is_some_and(|h| h.contains(x, y)) {
+            let (_, thumb) = self.hbar_metrics();
+            let range = (g.text.w - thumb).max(1.0);
+            let left = g.text.x + (self.scroll_x / self.max_scroll_x(&g).max(1.0)) * range;
+            self.drag = Drag::HBar { grab: (x - left).clamp(0.0, thumb) };
+            if x < left || x > left + thumb {
+                self.scroll_x += if x < left { -g.text.w } else { g.text.w };
+                self.clamp_scroll();
+            }
+            return;
+        }
+        if g.minimap.is_some_and(|m| m.contains(x, y)) {
+            self.drag = Drag::Minimap;
+            self.scroll_to_minimap_y(y);
+            return;
+        }
+        // gutter
+        if x < g.text.x {
+            self.focus = Focus::Editor;
+            let buf = self.editor.buffer();
+            let line = self.folds.row_to_line(self.row_at_y(y)).min(buf.len_lines() - 1);
+            if self.options.folding && x >= g.fold_x && self.folds.region_starting_at(line).is_some() {
+                self.folds.toggle(line);
+                self.sync_fold_anchors();
+                self.keep_caret_visible_after_fold();
+                return;
+            }
+            let (s, e) = (buf.line_start(line), buf.line_end_with_break(line));
+            self.editor.set_selections(SelectionSet::single(Selection::new(s, e)));
+            self.drag = Drag::Gutter { anchor_line: line };
+            return;
+        }
+        if !g.text.contains(x, y) {
+            return;
+        }
+        self.focus = Focus::Editor;
+        let off = self.offset_at(x, y);
+        let count = match self.last_click {
+            Some((t, lx, ly, c)) if self.now.duration_since(t) < DOUBLE_CLICK && (lx - x).abs() < 4.0 && (ly - y).abs() < 4.0 => (c % 3) + 1,
+            _ => 1,
+        };
+        self.last_click = Some((self.now, x, y, count));
+        self.blink_epoch = self.now;
+        if mods.ctrl && count == 1 && !mods.alt && self.features.definition {
+            self.editor.set_selections(SelectionSet::single(Selection::caret(off)));
+            self.events.push(ViewEvent::RequestDefinition { offset: off });
+            return;
+        }
+        let unit = match count {
+            1 => Unit::Char,
+            2 => Unit::Word,
+            _ => Unit::Line,
+        };
+        let (a, b) = self.unit_range(off, unit);
+        let mut sels = self.editor.selections().clone();
+        self.drag_base = None;
+        if mods.shift && count == 1 {
+            let p = *sels.primary();
+            let anchor = p.anchor;
+            sels = SelectionSet::single(Selection::new(anchor, off));
+            self.drag = Drag::Text { lo: anchor.min(off), hi: anchor.max(off), unit };
+        } else if mods.alt {
+            self.drag_base = Some(sels.clone());
+            sels = sels.with_added(Selection::new(a, b));
+            self.drag = Drag::Text { lo: a, hi: b, unit };
+        } else {
+            sels = SelectionSet::single(Selection::new(a, b));
+            self.drag = Drag::Text { lo: a, hi: b, unit };
+        }
+        self.editor.set_selections(sels);
+        self.editor.doc.break_undo_group();
+    }
+
+    fn overlay_click(&mut self, _x: f32, _y: f32, _b: MouseButton) -> Option<bool> {
+        let (x, y) = (_x, _y);
+        if let Some(rects) = self.picker_rects() {
+            if !rects.panel.contains(x, y) {
+                self.picker = None;
+                return Some(true);
+            }
+            for (i, r) in rects.rows.iter().enumerate() {
+                if r.contains(x, y) {
+                    let p = self.picker.as_mut().unwrap();
+                    p.selected = p.scroll + i;
+                    self.picker_key(Key::Enter, Mods::NONE);
+                    return Some(true);
+                }
+            }
+            return Some(true);
+        }
+        if let Some(r) = self.find_rects() {
+            if !r.widget.contains(x, y) {
+                if self.find.is_some() {
+                    self.focus = Focus::Editor;
+                }
+                return None;
+            }
+            self.focus = Focus::Find;
+            if r.close.contains(x, y) {
+                self.close_find();
+            } else if r.case.contains(x, y) {
+                self.find_key(Key::Char('c'), Mods::ALT);
+            } else if r.word.contains(x, y) {
+                self.find_key(Key::Char('w'), Mods::ALT);
+            } else if r.regex.contains(x, y) {
+                self.find_key(Key::Char('r'), Mods::ALT);
+            } else if r.next.contains(x, y) {
+                self.find_step(true);
+            } else if r.prev.contains(x, y) {
+                self.find_step(false);
+            } else if r.toggle_replace.contains(x, y) {
+                if let Some(f) = self.find.as_mut() {
+                    f.show_replace = !f.show_replace;
+                }
+            } else if r.replace_one.contains(x, y) {
+                self.replace_one();
+            } else if r.replace_all.contains(x, y) {
+                self.replace_all();
+            } else if r.find_input.contains(x, y) {
+                if let Some(f) = self.find.as_mut() {
+                    f.focus = FindFocus::Find;
+                }
+            } else if r.replace_input.contains(x, y) {
+                if let Some(f) = self.find.as_mut() {
+                    f.focus = FindFocus::Replace;
+                }
+            }
+            return Some(true);
+        }
+        if let Some((rect, rows)) = self.completion_rects() {
+            if rect.contains(x, y) {
+                for (i, r) in rows.iter().enumerate() {
+                    if r.contains(x, y) {
+                        if let Some(p) = self.completion.as_mut() {
+                            p.selected = p.scroll + i;
+                        }
+                        self.accept_completion();
+                        break;
+                    }
+                }
+                return Some(true);
+            }
+        }
+        None
+    }
+
+    // ---- status ------------------------------------------------------------------------------------
+
+    /// "Ln 3, Col 5" style text for the status bar.
+    pub fn position_text(&self) -> String {
+        let buf = self.editor.buffer();
+        let p = *self.editor.selections().primary();
+        let pos = buf.offset_to_position(p.head);
+        let col = buf.visual_column(pos.line, pos.col, self.editor.config.tab_size) + 1;
+        let mut s = format!("Ln {}, Col {}", pos.line + 1, col);
+        if !p.is_empty() {
+            s.push_str(&format!(" ({} selected)", p.len()));
+        }
+        if self.editor.selections().is_multi() {
+            s = format!("{} cursors", self.editor.selections().len());
+        }
+        s
+    }
+
+    pub fn page_up_down(&mut self, up: bool) {
+        let g = self.geometry();
+        self.scroll_y += if up { -g.text.h } else { g.text.h };
+        self.clamp_scroll();
+    }
+
+    pub fn select_motion(&mut self, m: Motion) {
+        self.run_action(Action::Edit(Command::Move { motion: m, select: false }));
+    }
+}
+
+/// Cell width carried around while computing content width.
+struct CellW(f32);
+
+fn m_cell(w: f32) -> CellW {
+    CellW(w)
+}

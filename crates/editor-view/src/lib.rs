@@ -6,10 +6,14 @@ pub mod frame;
 pub mod glyphs;
 pub mod input;
 pub mod raster;
+pub mod paint;
 pub mod theme;
+pub mod view;
 pub mod widgets;
 
 pub use frame::{Color, Frame, GlyphStyle, Item, Layer, Rect};
 pub use glyphs::{BitmapKind, FontMetrics, GlyphBitmap, GlyphCache};
 pub use theme::Theme;
 pub use input::{Action, InputEvent, Key, Mods, MouseButton};
+pub use view::{EditorView, Geometry, LanguageFeatures, ViewEvent, ViewOptions};
+pub use widgets::{CompletionEntry, PickerData, PickerItem, Severity, SignatureInfoView, ViewDiagnostic};
