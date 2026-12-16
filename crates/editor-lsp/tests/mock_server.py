@@ -19,6 +19,22 @@ Behaviour is otherwise keyed on the document URI's basename:
   * signatureHelp: canned (emoji in the label, offset + string params).
   * definition: "scalar" -> Location, "link" -> LocationLink[] into
     <root>/target.rs, else Location[] pointing back at the same document.
+  * implementation/typeDefinition/declaration: Location[] on line 10/11/12
+    (past the end of any test document, so columns pass through).
+  * prepareRename: "noprep" -> null, "defaultb" -> {defaultBehavior}, else
+    {range, placeholder} covering the 3 UTF-16 units from the position.
+  * rename: "norename" -> null, "docchanges" -> documentChanges form (a
+    versioned edit plus a CreateFile), else `changes` form with one edit in
+    the document and one in <root>/other.rs. Edit text is the new name.
+  * references: one Location, plus a declaration when includeDeclaration.
+  * codeAction: four canned items (see code), the title of the first echoes
+    the diagnostics the client sent (UTF-16 columns). "noactions" -> null.
+  * codeAction/resolve: echoes the item back with an edit added.
+  * formatting / rangeFormatting: edits that echo the options (and range).
+  * documentSymbol: "flat" -> SymbolInformation[], "nosym" -> null, else
+    a DocumentSymbol hierarchy.
+  * didOpen of a URI containing "applyedit" makes the server send a
+    workspace/applyEdit request (and log the client's reply).
 """
 import json
 import os
@@ -138,6 +154,15 @@ def handle(req):
                     "textDocumentSync": 1,
                     "hoverProvider": True,
                     "definitionProvider": True,
+                    "implementationProvider": True,
+                    "typeDefinitionProvider": True,
+                    "declarationProvider": True,
+                    "referencesProvider": True,
+                    "renameProvider": {"prepareProvider": True},
+                    "codeActionProvider": {"resolveProvider": True},
+                    "documentFormattingProvider": True,
+                    "documentRangeFormattingProvider": True,
+                    "documentSymbolProvider": True,
                     "completionProvider": {"triggerCharacters": [".", ":"]},
                     "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
                 },
@@ -162,6 +187,8 @@ def handle(req):
             log("mock: register-reply:%r" % (req.get("result"),))
         elif req["id"] == "odd-1":
             log("mock: odd-reply:%s" % (req.get("error") or {}).get("code"))
+        elif req["id"] == "apply-1":
+            log("mock: apply-reply:%r" % (req.get("result"),))
         return
     if not initialized and method not in ("exit",):
         log("mock: VIOLATION %s before initialized" % method)
@@ -173,6 +200,12 @@ def handle(req):
             os._exit(3)
         log("mock: didOpen v%d lang=%s" % (td["version"], td["languageId"]))
         publish(td["uri"], td["version"], td["text"])
+        if "applyedit" in td["uri"].rsplit("/", 1)[-1]:
+            send({"jsonrpc": "2.0", "id": "apply-1", "method": "workspace/applyEdit",
+                  "params": {"label": "mock edit", "edit": {"changes": {td["uri"]: [
+                      {"range": {"start": {"line": 0, "character": 2},
+                                 "end": {"line": 0, "character": 4}},
+                       "newText": "Z"}]}}}})
     elif method == "textDocument/didChange":
         td = params["textDocument"]
         text = params["contentChanges"][-1]["text"]
@@ -250,6 +283,110 @@ def handle(req):
                          "targetRange": rng, "targetSelectionRange": rng}])
         else:
             reply(req, [{"uri": uri, "range": rng}, {"uri": uri, "range": rng}])
+    elif method in ("textDocument/implementation", "textDocument/typeDefinition",
+                    "textDocument/declaration"):
+        line = {"textDocument/implementation": 10, "textDocument/typeDefinition": 11,
+                "textDocument/declaration": 12}[method]
+        rng = {"start": {"line": line, "character": 1}, "end": {"line": line, "character": 4}}
+        reply(req, [{"uri": uri, "range": rng}])
+    elif method == "textDocument/prepareRename":
+        line, ch = pos_of(req)
+        if "noprep" in name:
+            reply(req, None)
+        elif "defaultb" in name:
+            reply(req, {"defaultBehavior": True})
+        else:
+            reply(req, {"range": {"start": {"line": line, "character": ch},
+                                  "end": {"line": line, "character": ch + 3}},
+                        "placeholder": "old"})
+    elif method == "textDocument/rename":
+        line, ch = pos_of(req)
+        new = params["newName"]
+        rng = {"start": {"line": line, "character": ch},
+               "end": {"line": line, "character": ch + 3}}
+        if "norename" in name:
+            reply(req, None)
+        elif "docchanges" in name:
+            reply(req, {"documentChanges": [
+                {"textDocument": {"uri": uri, "version": 1},
+                 "edits": [{"range": rng, "newText": new}]},
+                {"kind": "create", "uri": root_uri + "/created.rs"}]})
+        else:
+            reply(req, {"changes": {
+                root_uri + "/other.rs": [{"range": rng, "newText": new}],
+                uri: [{"range": rng, "newText": new}]}})
+    elif method == "textDocument/references":
+        line, ch = pos_of(req)
+        rng = {"start": {"line": line, "character": ch},
+               "end": {"line": line, "character": ch + 1}}
+        locs = [{"uri": uri, "range": rng}]
+        if params["context"]["includeDeclaration"]:
+            decl = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}
+            locs.insert(0, {"uri": uri, "range": decl})
+        reply(req, locs)
+    elif method == "textDocument/codeAction":
+        if "noactions" in name:
+            reply(req, None)
+            return
+        diags = params["context"]["diagnostics"]
+        first = diags[0] if diags else {}
+        title = "fix:%d:%s:%r:%s:%s" % (
+            len(diags), first.get("message"), first.get("code"),
+            first.get("range", {}).get("start", {}).get("character"),
+            first.get("range", {}).get("end", {}).get("character"))
+        r = params["range"]
+        reply(req, [
+            {"title": title, "kind": "quickfix", "isPreferred": True,
+             "diagnostics": diags,
+             "edit": {"changes": {uri: [{"range": r, "newText": "FIXED"}]}}},
+            {"title": "Run mock", "command": "mock.run", "arguments": [1, "x"]},
+            {"title": "Lazy refactor", "kind": "refactor.extract", "data": {"id": 7}},
+            {"title": "Unavailable", "kind": "refactor",
+             "disabled": {"reason": "not here"},
+             "command": {"title": "n", "command": "mock.noop"}},
+            {"garbage": True},
+        ])
+    elif method == "codeAction/resolve":
+        item = dict(params)
+        item["edit"] = {"changes": {"%s/resolved.rs" % root_uri: [
+            {"range": {"start": {"line": 0, "character": 0},
+                       "end": {"line": 0, "character": 0}}, "newText": "id=%s" % item["data"]["id"]}]}}
+        reply(req, item)
+    elif method == "textDocument/formatting":
+        o = params["options"]
+        reply(req, [{"range": {"start": {"line": 0, "character": 0},
+                               "end": {"line": 0, "character": 2}},
+                     "newText": "fmt tab=%d spaces=%s" % (o["tabSize"], o["insertSpaces"])}])
+    elif method == "textDocument/rangeFormatting":
+        o = params["options"]
+        r = params["range"]
+        reply(req, [{"range": r,
+                     "newText": "rng %d:%d-%d:%d tab=%d" % (
+                         r["start"]["line"], r["start"]["character"],
+                         r["end"]["line"], r["end"]["character"], o["tabSize"])}])
+    elif method == "textDocument/documentSymbol":
+        def rg(l, a, b):
+            return {"start": {"line": l, "character": a}, "end": {"line": l, "character": b}}
+        if "nosym" in name:
+            reply(req, None)
+        elif "flat" in name:
+            reply(req, [
+                {"name": "S", "kind": 23, "location": {"uri": uri, "range": rg(0, 0, 5)}},
+                {"name": "m", "kind": 6, "containerName": "S",
+                 "location": {"uri": uri, "range": rg(0, 2, 4)}}])
+        else:
+            # Line 0 is "😀ab": the emoji is 2 UTF-16 units.
+            reply(req, [
+                {"name": "Outer", "kind": 5, "detail": "class", "range": rg(0, 0, 5),
+                 "selectionRange": rg(0, 2, 3),
+                 "children": [
+                     {"name": "inner", "kind": 12, "range": rg(0, 3, 5),
+                      "selectionRange": rg(0, 4, 5),
+                      "children": [{"name": "leaf", "kind": 13, "range": rg(0, 4, 5),
+                                    "selectionRange": rg(0, 4, 5)}]},
+                     {"name": "sib", "kind": 8, "range": rg(0, 3, 5),
+                      "selectionRange": rg(0, 3, 4)}]},
+                {"name": "Top2", "kind": 999, "range": rg(0, 0, 1), "selectionRange": rg(0, 0, 1)}])
     elif method == "shutdown":
         shutdown_seen = True
         reply(req, None)

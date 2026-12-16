@@ -24,7 +24,8 @@ use crate::convert;
 use crate::framing::{FrameReader, encode_frame};
 use crate::text::{DocText, path_to_uri};
 use crate::types::{
-    CompletionItem, Diagnostic, Location, Position, RequestId, SignatureHelp,
+    CodeAction, CompletionItem, Diagnostic, Location, Position, RenameTarget, RequestId,
+    SignatureHelp, Symbol, TextEdit, TextRange, WorkspaceEdit,
 };
 
 /// How long [`LspClient::shutdown`] and `Drop` wait for a graceful exit
@@ -135,6 +136,66 @@ pub enum LspEvent {
         /// Targets (possibly empty).
         locations: Vec<Location>,
     },
+    /// Result of a rename request: the edit to apply, `None` if the server
+    /// returned null (nothing to rename).
+    Rename {
+        /// The request.
+        id: RequestId,
+        /// Edits per file, in char columns.
+        edit: Option<WorkspaceEdit>,
+    },
+    /// Result of a prepare-rename request. `None` means the position cannot
+    /// be renamed.
+    PrepareRename {
+        /// The request.
+        id: RequestId,
+        /// The symbol that would be renamed.
+        target: Option<RenameTarget>,
+    },
+    /// Result of a find-references request.
+    References {
+        /// The request.
+        id: RequestId,
+        /// Reference sites (possibly empty).
+        locations: Vec<Location>,
+    },
+    /// Result of a code-action request.
+    CodeActions {
+        /// The request.
+        id: RequestId,
+        /// Available actions (possibly empty).
+        actions: Vec<CodeAction>,
+    },
+    /// Result of a code-action resolve request.
+    CodeActionResolved {
+        /// The request.
+        id: RequestId,
+        /// The action with its edit filled in.
+        action: CodeAction,
+    },
+    /// Result of a formatting or range-formatting request.
+    Formatting {
+        /// The request.
+        id: RequestId,
+        /// Edits that format the document (possibly empty), in char columns.
+        edits: Vec<TextEdit>,
+    },
+    /// Result of a document-symbol request.
+    DocumentSymbols {
+        /// The request.
+        id: RequestId,
+        /// The outline, flattened in pre-order.
+        symbols: Vec<Symbol>,
+    },
+    /// The server asked the client to apply a workspace edit
+    /// (`workspace/applyEdit`). The client has already answered
+    /// `applied: true`; the host is expected to apply `edit`.
+    ApplyEdit {
+        /// Label for undo history, if the server gave one.
+        label: Option<String>,
+        /// The edit, in char columns.
+        edit: WorkspaceEdit,
+    },
     /// A request failed (server error, unparsable result, or server gone).
     RequestFailed {
         /// The request.
@@ -163,6 +224,13 @@ enum Pending {
     Hover,
     SignatureHelp,
     Definition,
+    Rename,
+    PrepareRename { uri: String },
+    References,
+    CodeAction,
+    CodeActionResolve,
+    Formatting { uri: String },
+    DocumentSymbols { uri: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +259,9 @@ struct State {
     exit: Option<Option<i32>>,
     completion_triggers: Vec<String>,
     signature_triggers: Vec<String>,
+    /// Raw unresolved code actions of the latest code-action response.
+    code_action_raw: HashMap<u64, Value>,
+    next_action_token: u64,
 }
 
 struct Shared {
@@ -260,6 +331,19 @@ impl Shared {
         st.pending.insert(id, kind);
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.send_gated(&mut st, frame(&msg));
+        RequestId(id)
+    }
+
+    /// Allocates a request id and immediately answers it with `RequestFailed`.
+    fn fail_request(&self, message: &str) -> RequestId {
+        let mut st = self.lock();
+        let id = st.next_id;
+        st.next_id += 1;
+        drop(st);
+        self.emit(LspEvent::RequestFailed {
+            id: RequestId(id),
+            message: message.to_owned(),
+        });
         RequestId(id)
     }
 
@@ -362,10 +446,22 @@ impl Shared {
                 );
             }
             "workspace/applyEdit" => {
-                self.respond(
-                    id,
-                    Ok(json!({"applied": false, "failureReason": "editing is not supported"})),
-                );
+                let lookup = |uri: &str| self.doc(uri);
+                let edit = params
+                    .get("edit")
+                    .ok_or_else(|| "missing `edit`".to_owned())
+                    .and_then(|e| convert::parse_workspace_edit(e, &lookup));
+                match edit {
+                    Ok(edit) => {
+                        let label = params.get("label").and_then(Value::as_str).map(str::to_owned);
+                        self.respond(id, Ok(json!({"applied": true})));
+                        self.emit(LspEvent::ApplyEdit { label, edit });
+                    }
+                    Err(e) => self.respond(
+                        id,
+                        Ok(json!({"applied": false, "failureReason": e})),
+                    ),
+                }
             }
             _ => self.respond(id, Err((-32601, "method not found"))),
         }
@@ -468,6 +564,56 @@ impl Shared {
                 convert::parse_definition(result, &lookup)
                     .map(|locations| LspEvent::Definition { id: rid, locations })
             }
+            Pending::References => {
+                let lookup = |uri: &str| self.doc(uri);
+                convert::parse_definition(result, &lookup)
+                    .map(|locations| LspEvent::References { id: rid, locations })
+            }
+            Pending::Rename => {
+                let lookup = |uri: &str| self.doc(uri);
+                convert::parse_rename(result, &lookup)
+                    .map(|edit| LspEvent::Rename { id: rid, edit })
+            }
+            Pending::PrepareRename { uri } => {
+                let lookup = |u: &str| self.doc(u);
+                convert::parse_prepare_rename(result, &uri, &lookup)
+                    .map(|target| LspEvent::PrepareRename { id: rid, target })
+            }
+            Pending::Formatting { uri } => {
+                let lookup = |u: &str| self.doc(u);
+                convert::parse_text_edits(result, &uri, &lookup)
+                    .map(|edits| LspEvent::Formatting { id: rid, edits })
+            }
+            Pending::DocumentSymbols { uri } => {
+                let lookup = |u: &str| self.doc(u);
+                convert::parse_document_symbols(result, &uri, &lookup)
+                    .map(|symbols| LspEvent::DocumentSymbols { id: rid, symbols })
+            }
+            Pending::CodeAction => {
+                let lookup = |uri: &str| self.doc(uri);
+                convert::parse_code_actions(result, &lookup).map(|parsed| {
+                    let mut st = self.lock();
+                    st.code_action_raw.clear();
+                    let actions = parsed
+                        .into_iter()
+                        .map(|(mut action, raw)| {
+                            if let Some(raw) = raw {
+                                let token = st.next_action_token;
+                                st.next_action_token += 1;
+                                st.code_action_raw.insert(token, raw);
+                                action.resolve_token = Some(token);
+                            }
+                            action
+                        })
+                        .collect();
+                    LspEvent::CodeActions { id: rid, actions }
+                })
+            }
+            Pending::CodeActionResolve => {
+                let lookup = |uri: &str| self.doc(uri);
+                convert::parse_code_action_resolved(result, &lookup)
+                    .map(|action| LspEvent::CodeActionResolved { id: rid, action })
+            }
         };
         self.emit(ev.unwrap_or_else(|message| LspEvent::RequestFailed { id: rid, message }));
     }
@@ -504,7 +650,12 @@ pub(crate) fn client_capabilities() -> Value {
     let kinds: Vec<u32> = (1..=25).collect();
     json!({
         "general": {"positionEncodings": ["utf-16"]},
-        "workspace": {"workspaceFolders": true, "configuration": true},
+        "workspace": {
+            "workspaceFolders": true,
+            "configuration": true,
+            "applyEdit": true,
+            "workspaceEdit": {"documentChanges": true}
+        },
         "textDocument": {
             "synchronization": {
                 "dynamicRegistration": false,
@@ -543,7 +694,34 @@ pub(crate) fn client_capabilities() -> Value {
                 },
                 "contextSupport": false
             },
-            "definition": {"dynamicRegistration": false, "linkSupport": true}
+            "definition": {"dynamicRegistration": false, "linkSupport": true},
+            "implementation": {"dynamicRegistration": false, "linkSupport": true},
+            "typeDefinition": {"dynamicRegistration": false, "linkSupport": true},
+            "declaration": {"dynamicRegistration": false, "linkSupport": true},
+            "references": {"dynamicRegistration": false},
+            "rename": {
+                "dynamicRegistration": false,
+                "prepareSupport": true,
+                "honorsChangeAnnotations": false
+            },
+            "codeAction": {
+                "dynamicRegistration": false,
+                "isPreferredSupport": true,
+                "disabledSupport": true,
+                "dataSupport": true,
+                "resolveSupport": {"properties": ["edit"]},
+                "codeActionLiteralSupport": {"codeActionKind": {"valueSet": [
+                    "", "quickfix", "refactor", "refactor.extract", "refactor.inline",
+                    "refactor.rewrite", "source", "source.organizeImports"
+                ]}}
+            },
+            "documentSymbol": {
+                "dynamicRegistration": false,
+                "hierarchicalDocumentSymbolSupport": true,
+                "symbolKind": {"valueSet": (1..=26).collect::<Vec<u32>>()}
+            },
+            "formatting": {"dynamicRegistration": false},
+            "rangeFormatting": {"dynamicRegistration": false}
         }
     })
 }
@@ -694,6 +872,8 @@ impl LspClient {
                 exit: None,
                 completion_triggers: Vec::new(),
                 signature_triggers: Vec::new(),
+                code_action_raw: HashMap::new(),
+                next_action_token: 1,
             }),
             cv: Condvar::new(),
             out: out_tx,
@@ -903,6 +1083,142 @@ impl LspClient {
             .request(Pending::Definition, "textDocument/definition", params)
     }
 
+    /// Requests go-to-implementation. Result: [`LspEvent::Definition`]
+    /// (same payload as go-to-definition; match on the [`RequestId`]).
+    pub fn implementation(&self, uri: &str, pos: Position) -> RequestId {
+        let params = self.position_params(uri, pos);
+        self.shared
+            .request(Pending::Definition, "textDocument/implementation", params)
+    }
+
+    /// Requests go-to-type-definition. Result: [`LspEvent::Definition`].
+    pub fn type_definition(&self, uri: &str, pos: Position) -> RequestId {
+        let params = self.position_params(uri, pos);
+        self.shared
+            .request(Pending::Definition, "textDocument/typeDefinition", params)
+    }
+
+    /// Requests go-to-declaration. Result: [`LspEvent::Definition`].
+    pub fn declaration(&self, uri: &str, pos: Position) -> RequestId {
+        let params = self.position_params(uri, pos);
+        self.shared
+            .request(Pending::Definition, "textDocument/declaration", params)
+    }
+
+    /// Requests all references to the symbol at `pos`; `include_declaration`
+    /// also returns the declaration itself. Result: [`LspEvent::References`].
+    pub fn references(&self, uri: &str, pos: Position, include_declaration: bool) -> RequestId {
+        let mut params = self.position_params(uri, pos);
+        params["context"] = json!({"includeDeclaration": include_declaration});
+        self.shared
+            .request(Pending::References, "textDocument/references", params)
+    }
+
+    /// Asks whether the symbol at `pos` can be renamed and what range it
+    /// spans. Result: [`LspEvent::PrepareRename`].
+    pub fn prepare_rename(&self, uri: &str, pos: Position) -> RequestId {
+        let params = self.position_params(uri, pos);
+        self.shared.request(
+            Pending::PrepareRename { uri: uri.to_owned() },
+            "textDocument/prepareRename",
+            params,
+        )
+    }
+
+    /// Renames the symbol at `pos` to `new_name`. Result: [`LspEvent::Rename`]
+    /// carrying the edits; nothing is applied by the client.
+    pub fn rename(&self, uri: &str, pos: Position, new_name: &str) -> RequestId {
+        let mut params = self.position_params(uri, pos);
+        params["newName"] = json!(new_name);
+        self.shared
+            .request(Pending::Rename, "textDocument/rename", params)
+    }
+
+    /// Requests code actions for `range` (char columns). `diagnostics` are the
+    /// diagnostics overlapping the range (pass those last published for the
+    /// document); they are converted back to UTF-16 and sent as the request
+    /// context. Result: [`LspEvent::CodeActions`].
+    pub fn code_action(
+        &self,
+        uri: &str,
+        range: TextRange,
+        diagnostics: &[Diagnostic],
+    ) -> RequestId {
+        let doc = self.shared.doc(uri);
+        let diags: Vec<Value> = diagnostics
+            .iter()
+            .map(|d| convert::diagnostic_to_lsp(doc.as_deref(), d))
+            .collect();
+        let params = json!({
+            "textDocument": {"uri": uri},
+            "range": convert::range_to_lsp(doc.as_deref(), range),
+            "context": {"diagnostics": diags, "triggerKind": 1}
+        });
+        self.shared
+            .request(Pending::CodeAction, "textDocument/codeAction", params)
+    }
+
+    /// Asks the server to fill in the edit of an action returned with a
+    /// [`resolve_token`](CodeAction::resolve_token). Result:
+    /// [`LspEvent::CodeActionResolved`]. An action without a token (or one
+    /// from an older code-action response) fails immediately with
+    /// [`LspEvent::RequestFailed`].
+    pub fn resolve_code_action(&self, action: &CodeAction) -> RequestId {
+        let raw = action
+            .resolve_token
+            .and_then(|t| self.shared.lock().code_action_raw.get(&t).cloned());
+        match raw {
+            Some(raw) => self
+                .shared
+                .request(Pending::CodeActionResolve, "codeAction/resolve", raw),
+            None => self.shared.fail_request("code action cannot be resolved"),
+        }
+    }
+
+    /// Formats the whole document. Result: [`LspEvent::Formatting`].
+    pub fn formatting(&self, uri: &str, tab_size: u32, insert_spaces: bool) -> RequestId {
+        let params = json!({
+            "textDocument": {"uri": uri},
+            "options": {"tabSize": tab_size, "insertSpaces": insert_spaces}
+        });
+        self.shared.request(
+            Pending::Formatting { uri: uri.to_owned() },
+            "textDocument/formatting",
+            params,
+        )
+    }
+
+    /// Formats `range` (char columns). Result: [`LspEvent::Formatting`].
+    pub fn range_formatting(
+        &self,
+        uri: &str,
+        range: TextRange,
+        tab_size: u32,
+        insert_spaces: bool,
+    ) -> RequestId {
+        let doc = self.shared.doc(uri);
+        let params = json!({
+            "textDocument": {"uri": uri},
+            "range": convert::range_to_lsp(doc.as_deref(), range),
+            "options": {"tabSize": tab_size, "insertSpaces": insert_spaces}
+        });
+        self.shared.request(
+            Pending::Formatting { uri: uri.to_owned() },
+            "textDocument/rangeFormatting",
+            params,
+        )
+    }
+
+    /// Requests the document outline. Result: [`LspEvent::DocumentSymbols`].
+    pub fn document_symbols(&self, uri: &str) -> RequestId {
+        let params = json!({"textDocument": {"uri": uri}});
+        self.shared.request(
+            Pending::DocumentSymbols { uri: uri.to_owned() },
+            "textDocument/documentSymbol",
+            params,
+        )
+    }
+
     // ---- shutdown ----
 
     /// Politely stops the server (`shutdown` + `exit`), killing it if it has
@@ -980,6 +1296,30 @@ mod tests {
         assert!(td.hover.is_some() && td.signature_help.is_some());
         assert_eq!(td.definition.and_then(|d| d.link_support), Some(true));
         assert!(td.publish_diagnostics.is_some());
+    }
+
+    #[test]
+    fn action_capabilities_are_advertised() {
+        let caps: lsp_types::ClientCapabilities =
+            serde_json::from_value(client_capabilities()).expect("typed capabilities");
+        let td = caps.text_document.expect("textDocument");
+        assert_eq!(td.rename.and_then(|r| r.prepare_support), Some(true));
+        assert!(td.references.is_some());
+        assert!(td.formatting.is_some() && td.range_formatting.is_some());
+        assert_eq!(
+            td.document_symbol.and_then(|d| d.hierarchical_document_symbol_support),
+            Some(true)
+        );
+        let ca = td.code_action.expect("codeAction");
+        assert!(ca.code_action_literal_support.is_some());
+        assert_eq!(ca.is_preferred_support, Some(true));
+        assert!(ca.resolve_support.is_some());
+        assert_eq!(td.implementation.and_then(|d| d.link_support), Some(true));
+        assert_eq!(td.type_definition.and_then(|d| d.link_support), Some(true));
+        assert_eq!(td.declaration.and_then(|d| d.link_support), Some(true));
+        let ws = caps.workspace.expect("workspace");
+        assert_eq!(ws.apply_edit, Some(true));
+        assert_eq!(ws.workspace_edit.and_then(|w| w.document_changes), Some(true));
     }
 
     #[test]

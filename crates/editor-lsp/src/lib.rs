@@ -40,6 +40,7 @@ pub use client::{DEFAULT_SHUTDOWN_TIMEOUT, LspClient, LspError, LspEvent, Server
 pub use servers::{ServerTemplate, server_for_language, server_for_language_with, which, which_in};
 pub use text::{DocText, char_col_to_utf16, path_to_uri, uri_to_path, utf16_to_char_col};
 pub use types::{
-    CompletionItem, CompletionKind, Diagnostic, Location, Position, RequestId, Severity,
-    SignatureHelp, SignatureInfo, TextRange,
+    CodeAction, Command, CompletionItem, CompletionKind, Diagnostic, FileEdit, Location, Position,
+    RenameTarget, RequestId, ResourceOp, Severity, SignatureHelp, SignatureInfo, Symbol,
+    SymbolKind, TextEdit, TextRange, WorkspaceEdit,
 };

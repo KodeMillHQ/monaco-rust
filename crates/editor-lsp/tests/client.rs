@@ -331,6 +331,330 @@ fn definition_scalar_array_and_link() {
     );
 }
 
+// ---- actions: rename, references, code actions, formatting, symbols, applyEdit ----
+
+/// `😀` is two UTF-16 units, so every char column after it is shifted by one.
+const ACTION_DOC: &str = "😀abcd\n";
+
+fn open_action_doc(c: &LspClient, root: &Path, name: &str) -> String {
+    let uri = doc_uri(root, name);
+    c.did_open(&uri, "plaintext", ACTION_DOC).unwrap();
+    uri
+}
+
+fn rename_edit(c: &LspClient, uri: &str, new_name: &str) -> Option<WorkspaceEdit> {
+    let id = c.rename(uri, (0, 1), new_name);
+    wait_for(c, "Rename", |e| match e {
+        LspEvent::Rename { id: i, edit } if *i == id => Some(edit.clone()),
+        _ => None,
+    })
+}
+
+fn prepare_rename(c: &LspClient, uri: &str) -> Option<RenameTarget> {
+    let id = c.prepare_rename(uri, (0, 1));
+    wait_for(c, "PrepareRename", |e| match e {
+        LspEvent::PrepareRename { id: i, target } if *i == id => Some(target.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn rename_changes_form_converts_open_and_unreadable_files() {
+    let (c, root) = spawn("rename", &[]);
+    let uri = open_action_doc(&c, &root, "rename.rs");
+    let edit = rename_edit(&c, &uri, "better").expect("an edit");
+    assert!(edit.resource_ops.is_empty());
+    // Files come back sorted by URI: other.rs, rename.rs.
+    assert_eq!(edit.files.len(), 2);
+    // Not open and not on disk: columns pass through unconverted (utf16 2..5).
+    assert_eq!(edit.files[0].path, root.join("other.rs"));
+    assert_eq!(edit.files[0].version, None);
+    assert_eq!(
+        edit.files[0].edits,
+        vec![(TextRange { start: (0, 2), end: (0, 5) }, "better".to_string())]
+    );
+    // Open document: utf16 2..5 -> chars 1..4.
+    assert_eq!(edit.files[1].path, root.join("rename.rs"));
+    assert_eq!(edit.files[1].uri, uri);
+    assert_eq!(
+        edit.files[1].edits,
+        vec![(TextRange { start: (0, 1), end: (0, 4) }, "better".to_string())]
+    );
+}
+
+#[test]
+fn rename_document_changes_form_has_version_and_resource_ops() {
+    let (c, root) = spawn("rename-doc-changes", &[]);
+    let uri = open_action_doc(&c, &root, "docchanges.rs");
+    let edit = rename_edit(&c, &uri, "n").expect("an edit");
+    assert_eq!(edit.files.len(), 1);
+    assert_eq!(edit.files[0].version, Some(1));
+    assert_eq!(edit.files[0].edits[0].0, TextRange { start: (0, 1), end: (0, 4) });
+    assert_eq!(edit.resource_ops, vec![ResourceOp::Create { path: root.join("created.rs") }]);
+}
+
+#[test]
+fn rename_null_and_prepare_rename_shapes() {
+    let (c, root) = spawn("prepare-rename", &[]);
+    let none = open_action_doc(&c, &root, "norename.rs");
+    assert_eq!(rename_edit(&c, &none, "x"), None);
+
+    let ok = open_action_doc(&c, &root, "prep.rs");
+    assert_eq!(
+        prepare_rename(&c, &ok),
+        Some(RenameTarget {
+            range: Some(TextRange { start: (0, 1), end: (0, 4) }),
+            placeholder: Some("old".into()),
+        })
+    );
+    let default = open_action_doc(&c, &root, "defaultb.rs");
+    assert_eq!(prepare_rename(&c, &default), Some(RenameTarget::default()));
+    let null = open_action_doc(&c, &root, "noprep.rs");
+    assert_eq!(prepare_rename(&c, &null), None);
+}
+
+#[test]
+fn references_respect_include_declaration_and_convert_columns() {
+    let (c, root) = spawn("references", &[]);
+    let uri = open_action_doc(&c, &root, "refs.rs");
+    let refs = |include| {
+        let id = c.references(&uri, (0, 1), include);
+        wait_for(&c, "References", |e| match e {
+            LspEvent::References { id: i, locations } if *i == id => Some(locations.clone()),
+            _ => None,
+        })
+    };
+    let reference = Location {
+        path: root.join("refs.rs"),
+        range: TextRange { start: (0, 1), end: (0, 2) },
+    };
+    assert_eq!(refs(false), vec![reference.clone()]);
+    let with_decl = refs(true);
+    assert_eq!(with_decl.len(), 2);
+    // Declaration utf16 0..2 (the emoji) -> chars 0..1.
+    assert_eq!(with_decl[0].range, TextRange { start: (0, 0), end: (0, 1) });
+    assert_eq!(with_decl[1], reference);
+}
+
+fn code_actions(
+    c: &LspClient,
+    uri: &str,
+    range: TextRange,
+    diags: &[Diagnostic],
+) -> Vec<CodeAction> {
+    let id = c.code_action(uri, range, diags);
+    wait_for(c, "CodeActions", |e| match e {
+        LspEvent::CodeActions { id: i, actions } if *i == id => Some(actions.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn code_actions_send_diagnostics_and_parse_all_shapes() {
+    let (c, root) = spawn("code-actions", &[]);
+    let uri = open_action_doc(&c, &root, "actions.rs");
+    let diag = Diagnostic {
+        range: TextRange { start: (0, 1), end: (0, 3) },
+        severity: Severity::Warning,
+        message: "m".into(),
+        source: Some("mock".into()),
+        code: Some("7".into()),
+    };
+    let range = TextRange { start: (0, 1), end: (0, 3) };
+    let actions = code_actions(&c, &uri, range, &[diag]);
+    // The malformed fifth entry is skipped.
+    assert_eq!(actions.len(), 4, "{actions:#?}");
+
+    // 1: eager quick fix. The title echoes what the server received: one
+    // diagnostic, numeric code 7, UTF-16 columns 2..4.
+    let fix = &actions[0];
+    assert_eq!(fix.title, "fix:1:m:7:2:4");
+    assert_eq!(fix.kind.as_deref(), Some("quickfix"));
+    assert!(fix.is_preferred);
+    assert_eq!(fix.resolve_token, None);
+    let edit = fix.edit.as_ref().expect("eager edit");
+    assert_eq!(edit.files[0].path, root.join("actions.rs"));
+    assert_eq!(
+        edit.files[0].edits,
+        vec![(TextRange { start: (0, 1), end: (0, 3) }, "FIXED".to_string())]
+    );
+
+    // 2: bare Command.
+    let cmd = &actions[1];
+    assert_eq!(cmd.title, "Run mock");
+    assert_eq!(
+        cmd.command,
+        Some(Command {
+            title: "Run mock".into(),
+            command: "mock.run".into(),
+            arguments_json: Some("[1,\"x\"]".into()),
+        })
+    );
+    assert!(cmd.edit.is_none() && !cmd.is_preferred && cmd.disabled.is_none());
+
+    // 4: disabled, with a nested command object.
+    let off = &actions[3];
+    assert_eq!(off.disabled.as_deref(), Some("not here"));
+    assert_eq!(off.command.as_ref().map(|c| c.command.as_str()), Some("mock.noop"));
+    assert_eq!(off.command.as_ref().unwrap().arguments_json, None);
+
+    // 3: lazy action -> resolve fills in the edit.
+    let lazy = &actions[2];
+    assert_eq!(lazy.title, "Lazy refactor");
+    assert!(lazy.edit.is_none());
+    assert!(lazy.resolve_token.is_some());
+    let id = c.resolve_code_action(lazy);
+    let resolved = wait_for(&c, "CodeActionResolved", |e| match e {
+        LspEvent::CodeActionResolved { id: i, action } if *i == id => Some(action.clone()),
+        _ => None,
+    });
+    assert_eq!(resolved.title, "Lazy refactor");
+    assert_eq!(resolved.kind.as_deref(), Some("refactor.extract"));
+    let edit = resolved.edit.expect("resolved edit");
+    assert_eq!(edit.files[0].path, root.join("resolved.rs"));
+    assert_eq!(edit.files[0].edits[0].1, "id=7");
+
+    // An action that cannot be resolved fails immediately.
+    let id = c.resolve_code_action(fix);
+    wait_for(&c, "RequestFailed", |e| match e {
+        LspEvent::RequestFailed { id: i, .. } if *i == id => Some(()),
+        _ => None,
+    });
+}
+
+#[test]
+fn code_actions_without_diagnostics_and_null_result() {
+    let (c, root) = spawn("code-actions-empty", &[]);
+    let uri = open_action_doc(&c, &root, "actions.rs");
+    let actions = code_actions(&c, &uri, TextRange::default(), &[]);
+    assert_eq!(actions[0].title, "fix:0:None:None:None:None");
+    let none = open_action_doc(&c, &root, "noactions.rs");
+    assert!(code_actions(&c, &none, TextRange::default(), &[]).is_empty());
+}
+
+#[test]
+fn formatting_and_range_formatting_convert_edits() {
+    let (c, root) = spawn("formatting", &[]);
+    let uri = open_action_doc(&c, &root, "fmt.rs");
+    let id = c.formatting(&uri, 4, true);
+    let edits = wait_for(&c, "Formatting", |e| match e {
+        LspEvent::Formatting { id: i, edits } if *i == id => Some(edits.clone()),
+        _ => None,
+    });
+    // utf16 0..2 (the emoji) -> chars 0..1.
+    assert_eq!(
+        edits,
+        vec![(TextRange { start: (0, 0), end: (0, 1) }, "fmt tab=4 spaces=True".to_string())]
+    );
+
+    let range = TextRange { start: (0, 1), end: (0, 3) };
+    let id = c.range_formatting(&uri, range, 2, false);
+    let edits = wait_for(&c, "Formatting (range)", |e| match e {
+        LspEvent::Formatting { id: i, edits } if *i == id => Some(edits.clone()),
+        _ => None,
+    });
+    // The server saw utf16 2..4 and echoed it; the client maps it back.
+    assert_eq!(edits, vec![(range, "rng 0:2-0:4 tab=2".to_string())]);
+}
+
+fn symbols(c: &LspClient, uri: &str) -> Vec<Symbol> {
+    let id = c.document_symbols(uri);
+    wait_for(c, "DocumentSymbols", |e| match e {
+        LspEvent::DocumentSymbols { id: i, symbols } if *i == id => Some(symbols.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn document_symbols_hierarchical_are_flattened_with_depth() {
+    let (c, root) = spawn("symbols-tree", &[]);
+    let uri = open_action_doc(&c, &root, "outline.rs");
+    let syms = symbols(&c, &uri);
+    let summary: Vec<_> = syms
+        .iter()
+        .map(|s| (s.name.as_str(), s.kind, s.depth, s.container.as_deref()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("Outer", SymbolKind::Class, 0, None),
+            ("inner", SymbolKind::Function, 1, Some("Outer")),
+            ("leaf", SymbolKind::Variable, 2, Some("inner")),
+            ("sib", SymbolKind::Field, 1, Some("Outer")),
+            ("Top2", SymbolKind::Other, 0, None),
+        ]
+    );
+    assert_eq!(syms[0].detail.as_deref(), Some("class"));
+    // utf16 0..5 / 2..3 -> chars 0..4 / 1..2.
+    assert_eq!(syms[0].range, TextRange { start: (0, 0), end: (0, 4) });
+    assert_eq!(syms[0].selection_range, TextRange { start: (0, 1), end: (0, 2) });
+    assert_eq!(syms[1].selection_range, TextRange { start: (0, 3), end: (0, 4) });
+}
+
+#[test]
+fn document_symbols_flat_symbol_information_and_null() {
+    let (c, root) = spawn("symbols-flat", &[]);
+    let uri = open_action_doc(&c, &root, "flat.rs");
+    let syms = symbols(&c, &uri);
+    assert_eq!(syms.len(), 2);
+    assert_eq!(syms[0].name, "S");
+    assert_eq!(syms[0].kind, SymbolKind::Struct);
+    assert_eq!((syms[0].depth, syms[0].container.as_deref(), &syms[0].detail), (0, None, &None));
+    assert_eq!(syms[0].range, TextRange { start: (0, 0), end: (0, 4) });
+    assert_eq!(syms[0].selection_range, syms[0].range);
+    assert_eq!(syms[1].name, "m");
+    assert_eq!(syms[1].kind, SymbolKind::Method);
+    assert_eq!(syms[1].container.as_deref(), Some("S"));
+    assert_eq!(syms[1].depth, 0);
+    assert_eq!(syms[1].range, TextRange { start: (0, 1), end: (0, 3) });
+
+    let none = open_action_doc(&c, &root, "nosym.rs");
+    assert!(symbols(&c, &none).is_empty());
+}
+
+#[test]
+fn implementation_type_definition_and_declaration_reuse_definition_events() {
+    let (c, root) = spawn("goto-variants", &[]);
+    let uri = open_action_doc(&c, &root, "goto.rs");
+    let ids = [
+        (c.implementation(&uri, (0, 1)), 10),
+        (c.type_definition(&uri, (0, 1)), 11),
+        (c.declaration(&uri, (0, 1)), 12),
+    ];
+    for (id, line) in ids {
+        let locs = wait_for(&c, "Definition", |e| match e {
+            LspEvent::Definition { id: i, locations } if *i == id => Some(locations.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            locs,
+            vec![Location {
+                path: root.join("goto.rs"),
+                range: TextRange { start: (line, 1), end: (line, 4) },
+            }]
+        );
+    }
+}
+
+#[test]
+fn server_apply_edit_is_acknowledged_and_surfaced() {
+    let (c, root) = spawn("apply-edit", &[]);
+    let uri = open_action_doc(&c, &root, "applyedit.rs");
+    let (ev, _) = wait_with(&c, "ApplyEdit", |e| match e {
+        LspEvent::ApplyEdit { label, edit } => Some((label.clone(), edit.clone())),
+        _ => None,
+    });
+    assert_eq!(ev.0.as_deref(), Some("mock edit"));
+    assert_eq!(ev.1.files.len(), 1);
+    assert_eq!(ev.1.files[0].uri, uri);
+    // utf16 2..4 ("ab") -> chars 1..3.
+    assert_eq!(
+        ev.1.files[0].edits,
+        vec![(TextRange { start: (0, 1), end: (0, 3) }, "Z".to_string())]
+    );
+    wait_log(&c, "apply-reply:{'applied': True}");
+}
+
 #[test]
 fn requests_before_ready_are_queued_in_order() {
     let (c, root) = spawn("queued", &["--slow-init"]);
