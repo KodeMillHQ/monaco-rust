@@ -15,7 +15,7 @@ const HELP: &str = "\
 Kodemill editor demo
 
 USAGE
-  editor-demo [OPTIONS] [FILE]            edit a file (an empty buffer if none)
+  editor-demo [OPTIONS] [FILE...]         edit files, one tab each (an empty buffer if none)
   editor-demo [OPTIONS] --diff A B        compare two files
 
 OPTIONS
@@ -36,7 +36,7 @@ OPTIONS
 Press F1 for the command palette, Ctrl+P for files, Ctrl+F to find, F12 for definition.";
 
 struct Args {
-    file: Option<PathBuf>,
+    files: Vec<PathBuf>,
     diff: Option<(PathBuf, PathBuf)>,
     light: bool,
     inline: bool,
@@ -51,7 +51,7 @@ struct Args {
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
-    let mut a = Args { file: None, diff: None, light: false, inline: false, collapse: false, edit: false, lsp: true, screenshot: None, gpu: false, size: (1200, 800), scale: 1.0, keys: String::new() };
+    let mut a = Args { files: Vec::new(), diff: None, light: false, inline: false, collapse: false, edit: false, lsp: true, screenshot: None, gpu: false, size: (1200, 800), scale: 1.0, keys: String::new() };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
@@ -76,7 +76,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 a.diff = Some((x.into(), y.into()));
             }
             s if s.starts_with('-') => return Err(format!("unknown option `{s}` (try --help)")),
-            s => a.file = Some(s.into()),
+            s => a.files.push(s.into()),
         }
     }
     Ok(Some(a))
@@ -85,16 +85,18 @@ fn parse_args() -> Result<Option<Args>, String> {
 fn build_session(a: &Args, w: f32, h: f32, scale: f32, headless: bool) -> Session {
     let mut s = Session::new(w, h, scale, !headless);
     if let Some((x, y)) = &a.diff {
-        s.open_diff(x, y, w, h, scale);
-        if let Content::Diff(v) = &mut s.content {
+        s.open_diff(x, y);
+        if let Content::Diff(v) = s.content_mut() {
             if a.inline {
                 v.set_mode(editor_view::DiffMode::Inline);
             }
             v.set_collapse_unchanged(a.collapse);
             v.set_editable(a.edit);
         }
-    } else if let Some(f) = &a.file {
-        s.open_file(f, a.lsp && !headless);
+    } else {
+        for f in &a.files {
+            s.open_file(f, a.lsp && !headless);
+        }
     }
     s.set_light(a.light);
     s

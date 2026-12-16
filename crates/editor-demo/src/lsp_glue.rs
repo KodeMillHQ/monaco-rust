@@ -2,10 +2,11 @@
 
 use editor_core::Position;
 use editor_lsp::{
-    CompletionItem, CompletionKind, Diagnostic, LspClient, LspEvent, RequestId, Severity as LspSeverity, SignatureHelp, path_to_uri, server_for_language, which,
+    CodeAction, CompletionItem, CompletionKind, Diagnostic, Location, LspClient, LspEvent, RequestId, Severity as LspSeverity, SignatureHelp, Symbol, TextEdit, TextRange, WorkspaceEdit,
+    path_to_uri, server_for_language, which,
 };
 use editor_syntax::Lang;
-use editor_view::{CompletionEntry, EditorView, Severity, SignatureInfoView, ViewDiagnostic, ViewEvent};
+use editor_view::{CompletionEntry, EditorView, Severity, SignatureInfoView, ViewDiagnostic, ViewEvent, ViewSymbol};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -18,6 +19,13 @@ enum Pending {
     Hover { offset: usize },
     Signature,
     Definition,
+    Rename,
+    References,
+    Peek,
+    CodeActions,
+    Format,
+    Symbols,
+    Resolve,
 }
 
 /// What the app should do after pumping server events.
@@ -26,6 +34,18 @@ pub struct Outcome {
     pub redraw: bool,
     /// A go-to-definition result: open this file and put the caret at (line, col).
     pub jump: Option<(PathBuf, (usize, usize))>,
+    /// Results the session has to act on (it owns files, pickers and tabs).
+    pub followups: Vec<Followup>,
+}
+
+/// What a server answer asks the session to do.
+pub enum Followup {
+    /// Apply these edits (rename, quick fix, server-initiated).
+    Edit(WorkspaceEdit),
+    References(Vec<Location>),
+    Peek(Location),
+    Actions(Vec<CodeAction>),
+    Notice(String),
 }
 
 pub struct LspGlue {
@@ -36,13 +56,22 @@ pub struct LspGlue {
     version: i32,
     pending: HashMap<RequestId, Pending>,
     dirty_since: Option<Instant>,
+    /// Latest diagnostics, kept to send along with code-action requests.
+    last_diagnostics: Vec<Diagnostic>,
+    /// Start this server instead of the one known for the language (tests).
+    server_override: Option<editor_lsp::ServerTemplate>,
     /// Shown in the window title.
     pub status: String,
 }
 
 impl LspGlue {
     pub fn new(root: PathBuf) -> Self {
-        Self { client: None, lang_id: None, root, uri: None, version: 0, pending: HashMap::new(), dirty_since: None, status: String::new() }
+        Self { client: None, lang_id: None, root, uri: None, version: 0, pending: HashMap::new(), dirty_since: None, last_diagnostics: Vec::new(), server_override: None, status: String::new() }
+    }
+
+    #[cfg(test)]
+    pub fn set_server_override(&mut self, t: editor_lsp::ServerTemplate) {
+        self.server_override = Some(t);
     }
 
     pub fn active(&self) -> bool {
@@ -76,7 +105,7 @@ impl LspGlue {
 
     fn start(&mut self, lang_id: &'static str) {
         self.lang_id = Some(lang_id);
-        let Some(template) = server_for_language(lang_id) else {
+        let Some(template) = self.server_override.clone().or_else(|| server_for_language(lang_id)) else {
             self.status = format!("LSP: no server known for {lang_id}");
             return;
         };
@@ -109,6 +138,11 @@ impl LspGlue {
         f.hover = true;
         f.signature = true;
         f.definition = true;
+        f.rename = true;
+        f.references = true;
+        f.code_actions = true;
+        f.format = true;
+        f.symbols = true;
         f.completion_triggers = c.completion_trigger_characters().iter().filter_map(|s| s.chars().next()).collect();
         f.signature_triggers = c.signature_trigger_characters().iter().filter_map(|s| s.chars().next()).collect();
     }
@@ -151,7 +185,15 @@ impl LspGlue {
     /// Handle a view event that needs the server. Returns true if it did.
     pub fn request(&mut self, view: &EditorView, ev: &ViewEvent) -> bool {
         let offset = match ev {
-            ViewEvent::RequestCompletion { offset, .. } | ViewEvent::RequestHover { offset } | ViewEvent::RequestSignatureHelp { offset } | ViewEvent::RequestDefinition { offset } => *offset,
+            ViewEvent::RequestCompletion { offset, .. }
+            | ViewEvent::RequestHover { offset }
+            | ViewEvent::RequestSignatureHelp { offset }
+            | ViewEvent::RequestDefinition { offset }
+            | ViewEvent::RequestRename { offset, .. }
+            | ViewEvent::RequestReferences { offset }
+            | ViewEvent::RequestPeek { offset } => *offset,
+            ViewEvent::RequestCodeActions { start, .. } => *start,
+            ViewEvent::RequestFormat { .. } | ViewEvent::RequestSymbols => 0,
             _ => return false,
         };
         self.flush(view, true);
@@ -168,12 +210,57 @@ impl LspGlue {
             ViewEvent::RequestSignatureHelp { .. } => {
                 self.pending.insert(c.signature_help(&uri, pos), Pending::Signature);
             }
-            _ => {
+            ViewEvent::RequestDefinition { .. } => {
                 self.pending.insert(c.definition(&uri, pos), Pending::Definition);
             }
+            ViewEvent::RequestPeek { .. } => {
+                self.pending.insert(c.definition(&uri, pos), Pending::Peek);
+            }
+            ViewEvent::RequestRename { new_name, .. } => {
+                self.pending.insert(c.rename(&uri, pos, new_name), Pending::Rename);
+            }
+            ViewEvent::RequestReferences { .. } => {
+                self.pending.insert(c.references(&uri, pos, true), Pending::References);
+            }
+            ViewEvent::RequestCodeActions { start, end } => {
+                let buf = view.editor.buffer();
+                let (a, b) = (buf.offset_to_position(*start), buf.offset_to_position(*end));
+                let range = TextRange { start: (a.line, a.col), end: (b.line, b.col) };
+                let diags: Vec<Diagnostic> = self
+                    .last_diagnostics
+                    .iter()
+                    .filter(|d| d.range.start <= range.end && range.start <= d.range.end)
+                    .cloned()
+                    .collect();
+                self.pending.insert(c.code_action(&uri, range, &diags), Pending::CodeActions);
+            }
+            ViewEvent::RequestFormat { range } => {
+                let tab = view.editor.config.tab_size as u32;
+                let id = match range {
+                    None => c.formatting(&uri, tab, true),
+                    Some((a, b)) => {
+                        let buf = view.editor.buffer();
+                        let (pa, pb) = (buf.offset_to_position(*a), buf.offset_to_position(*b));
+                        c.range_formatting(&uri, TextRange { start: (pa.line, pa.col), end: (pb.line, pb.col) }, tab, true)
+                    }
+                };
+                self.pending.insert(id, Pending::Format);
+            }
+            ViewEvent::RequestSymbols => {
+                self.pending.insert(c.document_symbols(&uri), Pending::Symbols);
+            }
+            _ => return false,
         }
         true
     }
+
+    /// Ask the server to fill in the edit of a code action that came without one.
+    pub fn resolve(&mut self, action: &CodeAction) {
+        if let Some(c) = &self.client {
+            self.pending.insert(c.resolve_code_action(action), Pending::Resolve);
+        }
+    }
+
 
     /// Drain server events into the view.
     pub fn pump(&mut self, view: &mut EditorView) -> Outcome {
@@ -190,6 +277,7 @@ impl LspGlue {
                         continue;
                     }
                     view.set_diagnostics(items.iter().map(|d| to_view_diagnostic(view, d)).collect());
+                    self.last_diagnostics = items;
                     out.redraw = true;
                 }
                 LspEvent::Completion { id, items } => {
@@ -211,13 +299,63 @@ impl LspGlue {
                         out.redraw = true;
                     }
                 }
-                LspEvent::Definition { id, locations } => {
+                LspEvent::Definition { id, locations } => match self.pending.remove(&id) {
+                    Some(Pending::Peek) => out.followups.push(match locations.into_iter().next() {
+                        Some(l) => Followup::Peek(l),
+                        None => Followup::Notice("No definition found.".into()),
+                    }),
+                    Some(_) => out.jump = locations.first().map(|l| (l.path.clone(), l.range.start)),
+                    None => {}
+                },
+                LspEvent::Rename { id, edit } => {
                     if self.pending.remove(&id).is_some() {
-                        out.jump = locations.first().map(|l| (l.path.clone(), l.range.start));
+                        out.followups.push(match edit {
+                            Some(e) if !e.files.is_empty() => Followup::Edit(e),
+                            _ => Followup::Notice("Nothing to rename here.".into()),
+                        });
                     }
                 }
+                LspEvent::References { id, locations } => {
+                    if self.pending.remove(&id).is_some() {
+                        out.followups.push(if locations.is_empty() { Followup::Notice("No references found.".into()) } else { Followup::References(locations) });
+                    }
+                }
+                LspEvent::CodeActions { id, actions } => {
+                    if self.pending.remove(&id).is_some() {
+                        out.followups.push(if actions.is_empty() { Followup::Notice("No quick fixes available.".into()) } else { Followup::Actions(actions) });
+                    }
+                }
+                LspEvent::CodeActionResolved { id, action } => {
+                    if self.pending.remove(&id).is_some() {
+                        out.followups.push(match action.edit {
+                            Some(e) => Followup::Edit(e),
+                            None => Followup::Notice("That action needs a server command, which the demo does not run.".into()),
+                        });
+                    }
+                }
+                LspEvent::Formatting { id, edits } => {
+                    if self.pending.remove(&id).is_some() {
+                        let list = edits_to_offsets(view, &edits);
+                        if list.is_empty() {
+                            view.notify("Already formatted.");
+                        } else if !view.apply_text_edits(list) {
+                            view.notify("Could not apply the formatting edits.");
+                        }
+                        out.redraw = true;
+                    }
+                }
+                LspEvent::DocumentSymbols { id, symbols } => {
+                    if self.pending.remove(&id).is_some() {
+                        view.show_symbols(to_view_symbols(view, &symbols));
+                        out.redraw = true;
+                    }
+                }
+                LspEvent::ApplyEdit { edit, .. } => out.followups.push(Followup::Edit(edit)),
                 LspEvent::RequestFailed { id, .. } => {
-                    self.pending.remove(&id);
+                    if self.pending.remove(&id).is_some() {
+                        view.notify("The language server could not do that.");
+                        out.redraw = true;
+                    }
                 }
                 LspEvent::Exited { .. } => {
                     self.status = "LSP: server exited".into();
@@ -255,6 +393,24 @@ fn to_view_diagnostic(view: &EditorView, d: &Diagnostic) -> ViewDiagnostic {
         message: d.message.clone(),
         source: d.source.clone().unwrap_or_default(),
     }
+}
+
+/// Server edits (char columns) as `(start, end, text)` char offsets of the view.
+pub fn edits_to_offsets(view: &EditorView, edits: &[TextEdit]) -> Vec<(usize, usize, String)> {
+    edits.iter().map(|(r, t)| (offset_of(view, r.start), offset_of(view, r.end), t.clone())).collect()
+}
+
+fn to_view_symbols(view: &EditorView, symbols: &[Symbol]) -> Vec<ViewSymbol> {
+    symbols
+        .iter()
+        .map(|s| ViewSymbol {
+            name: s.name.clone(),
+            kind: format!("{:?}", s.kind).to_lowercase(),
+            start: offset_of(view, s.selection_range.start),
+            end: offset_of(view, s.range.end),
+            depth: s.depth,
+        })
+        .collect()
 }
 
 fn kind_letter(k: CompletionKind) -> char {

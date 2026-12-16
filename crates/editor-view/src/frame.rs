@@ -93,6 +93,21 @@ impl Frame {
         Self { width, height, clear, layers: Vec::new() }
     }
 
+    /// Move everything down by `dy` pixels (to make room above the content).
+    pub fn translate_y(&mut self, dy: f32) {
+        for layer in &mut self.layers {
+            if let Some(c) = layer.clip.as_mut() {
+                c.y += dy;
+            }
+            for it in &mut layer.items {
+                match it {
+                    Item::Rect { rect, .. } => rect.y += dy,
+                    Item::Glyph { y, .. } => *y += dy,
+                }
+            }
+        }
+    }
+
     pub fn item_count(&self) -> usize {
         self.layers.iter().map(|l| l.items.len()).sum()
     }
