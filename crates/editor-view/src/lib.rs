@@ -1,6 +1,7 @@
 //! Editor widget: display list, glyphs, software rasterizer, theme, folding
 //! and (in later modules) the editor view itself.
 
+pub mod bidi;
 pub mod brackets;
 pub mod diffview;
 pub mod fold;

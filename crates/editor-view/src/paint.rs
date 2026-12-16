@@ -304,8 +304,29 @@ impl EditorView {
 
     /// x of char column `col` of `row`'s line, as drawn on that row.
     fn row_x(&self, g: &Geometry, row: &VRow, col: usize) -> f32 {
-        let vis = self.editor.buffer().visual_column(row.line, col, self.editor.config.tab_size);
+        let vis = self.cell_of(row.line, col);
         g.text.x + g.text_pad - self.scroll_x + (row.seg.indent + vis.saturating_sub(row.seg.start_vis)) as f32 * g.cell_w
+    }
+
+    /// Left edge of the cell holding char column `col` (unlike `row_x`, which
+    /// is where a caret before it sits: the right edge for right-to-left characters).
+    fn cell_left(&self, g: &Geometry, row: &VRow, col: usize) -> f32 {
+        match self.bidi_line(row.line) {
+            Some(b) if col < b.start.len() => g.text.x + g.text_pad - self.scroll_x + b.start[col] as f32 * g.cell_w,
+            _ => self.row_x(g, row, col),
+        }
+    }
+
+    /// Horizontal extents `(left, right)` covering the char columns `a..b` of
+    /// a row: one for ordinary text, one per visual run in right-to-left text.
+    fn range_x(&self, g: &Geometry, row: &VRow, a: usize, b: usize) -> Vec<(f32, f32)> {
+        match self.bidi_line(row.line) {
+            Some(bd) => {
+                let x0 = g.text.x + g.text_pad - self.scroll_x;
+                bd.ranges(a, b).into_iter().map(|(s, e)| (x0 + s as f32 * g.cell_w, x0 + e as f32 * g.cell_w)).collect()
+            }
+            None => vec![(self.row_x(g, row, a), self.row_x(g, row, b))],
+        }
     }
 
     /// The part of the line range `a..b` (char columns) that this row shows.
@@ -367,8 +388,9 @@ impl EditorView {
                         if hit && buf.line_start(r.line) + i != a {
                             if let Some((ca, cb)) = Self::clip(r, i, i + w.len()) {
                                 if cb > ca {
-                                    let (xa, xb) = (self.row_x(g, r, ca), self.row_x(g, r, cb));
-                                    cv.rect(Rect::new(xa, r.y, xb - xa, g.line_h), th.word_highlight);
+                                    for (xa, xb) in self.range_x(g, r, ca, cb) {
+                                        cv.rect(Rect::new(xa, r.y, xb - xa, g.line_h), th.word_highlight);
+                                    }
                                 }
                             }
                             i += w.len();
@@ -395,8 +417,9 @@ impl EditorView {
                     if cb <= ca && !(ca == ma && ma == mb) {
                         continue;
                     }
-                    let (xa, xb) = (self.row_x(g, r, ca), self.row_x(g, r, cb));
-                    cv.rect(Rect::new(xa, r.y, (xb - xa).max(cw * 0.5), g.line_h), color);
+                    for (xa, xb) in self.range_x(g, r, ca, cb) {
+                        cv.rect(Rect::new(xa, r.y, (xb - xa).max(cw * 0.5), g.line_h), color);
+                    }
                 }
             }
         }
@@ -416,12 +439,17 @@ impl EditorView {
                 let a = s.start().max(ls) - ls;
                 let b = s.end().min(le) - ls;
                 let Some((ca, cb)) = Self::clip(r, a, b) else { continue };
-                let (xa, mut xb) = (self.row_x(g, r, ca), self.row_x(g, r, cb));
+                let mut runs = self.range_x(g, r, ca, cb);
                 if r.last && (s.end() > le && s.start() <= le && lb > le || (s.end() > le && le == ls && s.start() <= ls)) {
-                    xb += (cw * 0.6).round().max(2.0);
+                    // the selected line break shows as a short tail after the text
+                    if let Some(last) = runs.last_mut() {
+                        last.1 += (cw * 0.6).round().max(2.0);
+                    }
                 }
-                if xb > xa {
-                    cv.rect(Rect::new(xa, r.y, xb - xa, g.line_h), sel_color);
+                for (xa, xb) in runs {
+                    if xb > xa {
+                        cv.rect(Rect::new(xa, r.y, xb - xa, g.line_h), sel_color);
+                    }
                 }
             }
         }
@@ -432,7 +460,7 @@ impl EditorView {
                 for off in [a, b] {
                     let p = buf.offset_to_position(off);
                     if let Some(r) = Self::row_for(&vis, p.line, p.col) {
-                        let x = self.row_x(g, r, p.col);
+                        let x = self.cell_left(g, r, p.col);
                         let rc = Rect::new(x, r.y, cw, g.line_h);
                         cv.rect(rc, th.bracket_match_bg);
                         cv.border(rc, 1.0f32.max(self.scale.round()), th.bracket_match_border);
@@ -485,18 +513,33 @@ impl EditorView {
                 prev_line = r.line;
             }
             let text = buf.line_text(r.line);
+            let bd = self.bidi_line(r.line);
             let mut vis_col = r.seg.start_vis;
             let mut si = 0;
+            let mut base_x = f32::NEG_INFINITY;
             for (col, ch) in text.chars().enumerate().skip(r.seg.start_col).take(r.seg.end_col - r.seg.start_col) {
                 while si < spans[li].len() && spans[li][si].end_col <= col {
                     si += 1;
                 }
-                let w = if ch == '\t' { tab - vis_col % tab } else { ch.width().unwrap_or(0) };
-                let x = x0 + (r.seg.indent + vis_col - r.seg.start_vis) as f32 * cw;
-                if x > right {
+                let (x, w, ch) = match &bd {
+                    Some(b) => (x0 + b.start[col] as f32 * cw, b.width[col], b.shown[col]),
+                    None => {
+                        let w = if ch == '\t' { tab - vis_col % tab } else { ch.width().unwrap_or(0) };
+                        (x0 + (r.seg.indent + vis_col - r.seg.start_vis) as f32 * cw, w, ch)
+                    }
+                };
+                if bd.is_none() {
+                    vis_col += w;
+                }
+                if x > right && bd.is_none() {
                     break;
                 }
-                if x + w as f32 * cw >= g.text.x && !ch.is_whitespace() && w > 0 {
+                // a combining mark rides on the cell of the character before it
+                if w > 0 {
+                    base_x = x;
+                }
+                let (x, w) = if w == 0 && !ch.is_control() && base_x.is_finite() { (base_x, 1) } else { (x, w) };
+                if x + w as f32 * cw >= g.text.x && x <= right && !ch.is_whitespace() && w > 0 {
                     let mut color = match spans[li].get(si) {
                         Some(sp) if sp.start_col <= col => th.token_color(sp.kind),
                         _ => th.foreground,
@@ -506,7 +549,6 @@ impl EditorView {
                     }
                     cv.glyph(x, r.y, ch, color);
                 }
-                vis_col += w;
             }
         }
 
@@ -528,9 +570,9 @@ impl EditorView {
                     continue;
                 }
                 let Some((ca, cb)) = Self::clip(r, a - ls, (b - ls).min(buf.line_len(r.line))) else { continue };
-                let xa = self.row_x(g, r, ca);
-                let xb = self.row_x(g, r, cb).max(xa + cw);
-                self.squiggle(cv, xa, xb, r.y + g.line_h - 3.0 * self.scale.max(1.0), color);
+                for (xa, xb) in self.range_x(g, r, ca, cb) {
+                    self.squiggle(cv, xa, xb.max(xa + cw), r.y + g.line_h - 3.0 * self.scale.max(1.0), color);
+                }
             }
         }
 
@@ -557,9 +599,13 @@ impl EditorView {
                         let (ma, mb) = (if line == la { a - ls } else { 0 }, if line == lb { b - ls } else { buf.line_len(line) });
                         for r in vis.iter().filter(|r| r.line == line) {
                             let Some((ca, cb)) = Self::clip(r, ma, mb) else { continue };
-                            let (xa, xb) = (self.row_x(g, r, ca), self.row_x(g, r, cb));
-                            let w = if cb > ca { xb - xa } else { (2.0 * self.scale).round().max(1.0) };
-                            cv.rect(Rect::new(xa, r.y, w, g.line_h), color);
+                            if cb <= ca {
+                                cv.rect(Rect::new(self.row_x(g, r, ca), r.y, (2.0 * self.scale).round().max(1.0), g.line_h), color);
+                                continue;
+                            }
+                            for (xa, xb) in self.range_x(g, r, ca, cb) {
+                                cv.rect(Rect::new(xa, r.y, xb - xa, g.line_h), color);
+                            }
                         }
                     }
                 }

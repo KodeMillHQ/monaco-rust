@@ -529,6 +529,7 @@ dependencies = [
  "editor-diff",
  "editor-syntax",
  "png",
+ "unicode-bidi",
  "unicode-width",
 ]
 

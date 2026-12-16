@@ -59,6 +59,8 @@ pub struct ViewOptions {
     pub breadcrumbs: bool,
     /// Install a small snippet set per language (see `snippet::builtin`).
     pub builtin_snippets: bool,
+    /// Lay out right-to-left text with the bidirectional algorithm.
+    pub bidi: bool,
     pub word_highlight: bool,
     pub status_bar: bool,
     pub read_only: bool,
@@ -80,6 +82,7 @@ impl Default for ViewOptions {
             sticky_scroll: true,
             breadcrumbs: false,
             builtin_snippets: true,
+            bidi: true,
             word_highlight: true,
             status_bar: true,
             read_only: false,
@@ -189,6 +192,8 @@ pub struct EditorView {
     pub menu: Option<ContextMenu>,
     /// Snippets that complete by prefix.
     pub(crate) snippets: Vec<Snippet>,
+    /// Bidi layout of lines with right-to-left text, for one buffer version and tab size.
+    bidi_cache: std::cell::RefCell<((u64, usize), std::collections::HashMap<usize, Option<std::rc::Rc<crate::bidi::LineBidi>>>)>,
     pub(crate) snippet: Option<SnippetSession>,
     snippet_busy: bool,
     pub completion: Option<CompletionPopup>,
@@ -249,6 +254,7 @@ impl EditorView {
             picker: None,
             menu: None,
             snippets: Vec::new(),
+            bidi_cache: Default::default(),
             snippet: None,
             snippet_busy: false,
             completion: None,
@@ -562,10 +568,47 @@ impl EditorView {
     }
 
     /// Char offset nearest to the pixel position.
+    /// The visual layout of `line` when it holds right-to-left text. Wrapped
+    /// lines and views with `options.bidi` off keep their logical order.
+    pub fn bidi_line(&self, line: usize) -> Option<std::rc::Rc<crate::bidi::LineBidi>> {
+        if !self.options.bidi {
+            return None;
+        }
+        let buf = self.editor.buffer();
+        let tab = self.editor.config.tab_size;
+        let found = {
+            let mut c = self.bidi_cache.borrow_mut();
+            if c.0 != (buf.version(), tab) {
+                *c = ((buf.version(), tab), Default::default());
+            }
+            match c.1.get(&line) {
+                Some(hit) => hit.clone(),
+                None => {
+                    let r = crate::bidi::analyze(&buf.line_text(line), tab).map(std::rc::Rc::new);
+                    c.1.insert(line, r.clone());
+                    r
+                }
+            }
+        };
+        found.filter(|_| self.line_segs(line).len() == 1)
+    }
+
+    /// Visual cell of the caret position before char column `col` of `line`.
+    pub(crate) fn cell_of(&self, line: usize, col: usize) -> usize {
+        match self.bidi_line(line) {
+            Some(b) => b.caret_cell(col),
+            None => self.editor.buffer().visual_column(line, col, self.editor.config.tab_size),
+        }
+    }
+
     pub fn offset_at(&self, x: f32, y: f32) -> usize {
         let g = self.geometry();
         let buf = self.editor.buffer();
         let (line, si) = self.row_line_seg(self.row_at_y(y));
+        if let Some(b) = self.bidi_line(line) {
+            let xc = (x - (g.text.x + g.text_pad - self.scroll_x)) / g.cell_w;
+            return buf.line_start(line) + b.col_at(xc.max(0.0));
+        }
         let segs = self.line_segs(line);
         let seg = segs[si.min(segs.len() - 1)];
         let cells = ((x - (g.text.x + g.text_pad - self.scroll_x)) / g.cell_w + 0.5).floor().max(0.0) as usize;
@@ -582,7 +625,7 @@ impl EditorView {
         let g = self.geometry();
         let buf = self.editor.buffer();
         let p = buf.offset_to_position(offset);
-        let vis = buf.visual_column(p.line, p.col, self.editor.config.tab_size);
+        let vis = self.cell_of(p.line, p.col);
         let (row, seg) = self.row_of_offset(offset);
         let cells = seg.indent + vis.saturating_sub(seg.start_vis);
         (g.text.x + g.text_pad - self.scroll_x + cells as f32 * g.cell_w, g.text.y + row as f32 * g.line_h - self.scroll_y)
