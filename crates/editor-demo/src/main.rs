@@ -22,6 +22,7 @@ OPTIONS
   --light                 light theme
   --inline                (diff) start in inline mode
   --collapse              (diff) collapse unchanged regions
+  --edit                  (diff) make the right-hand file editable (Ctrl+S saves it)
   --no-lsp                do not start a language server
   --screenshot OUT.png    render one frame to a PNG and exit (no window)
   --gpu                   (with --screenshot) render on the GPU instead of the software reference
@@ -40,6 +41,7 @@ struct Args {
     light: bool,
     inline: bool,
     collapse: bool,
+    edit: bool,
     lsp: bool,
     screenshot: Option<PathBuf>,
     gpu: bool,
@@ -49,7 +51,7 @@ struct Args {
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
-    let mut a = Args { file: None, diff: None, light: false, inline: false, collapse: false, lsp: true, screenshot: None, gpu: false, size: (1200, 800), scale: 1.0, keys: String::new() };
+    let mut a = Args { file: None, diff: None, light: false, inline: false, collapse: false, edit: false, lsp: true, screenshot: None, gpu: false, size: (1200, 800), scale: 1.0, keys: String::new() };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
@@ -58,6 +60,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--light" => a.light = true,
             "--inline" => a.inline = true,
             "--collapse" => a.collapse = true,
+            "--edit" => a.edit = true,
             "--no-lsp" => a.lsp = false,
             "--gpu" => a.gpu = true,
             "--screenshot" => a.screenshot = Some(value("--screenshot")?.into()),
@@ -88,6 +91,7 @@ fn build_session(a: &Args, w: f32, h: f32, scale: f32, headless: bool) -> Sessio
                 v.set_mode(editor_view::DiffMode::Inline);
             }
             v.set_collapse_unchanged(a.collapse);
+            v.set_editable(a.edit);
         }
     } else if let Some(f) = &a.file {
         s.open_file(f, a.lsp && !headless);

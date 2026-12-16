@@ -1,12 +1,15 @@
-//! A read-only diff viewer: side-by-side or inline, synchronized scrolling,
-//! collapsible unchanged regions, next/previous change navigation.
+//! A diff viewer/editor: side-by-side or inline, synchronized scrolling,
+//! collapsible unchanged regions, next/previous change navigation. Text can be
+//! selected and copied on both sides; the modified side is editable on request
+//! and every hunk can be reverted to the original.
 
 use crate::frame::{Color, Frame, Rect};
 use crate::glyphs::GlyphCache;
-use crate::input::{InputEvent, Key, Mods, MouseButton};
+use crate::input::{Action, InputEvent, Key, Mods, MouseButton, action_table, lookup};
+use crate::view::ViewEvent;
 use crate::paint::{fit, spans_runs, text_cells, Canvas};
 use crate::theme::Theme;
-use editor_core::Buffer;
+use editor_core::{Buffer, Command, Edit, EditKind, Editor, Selection, SelectionSet};
 use editor_diff::{
     Diff, DiffOptions, FoldRow, InlineKind, RowKind, fold_unchanged, inline_rows, line_count, side_by_side_rows,
 };
@@ -69,8 +72,8 @@ pub struct DiffView {
     font_pt: f32,
     width: f32,
     height: f32,
-    original: Buffer,
-    modified: Buffer,
+    ed_o: Editor,
+    ed_m: Editor,
     original_text: String,
     modified_text: String,
     n_original: usize,
@@ -94,6 +97,15 @@ pub struct DiffView {
     mouse: Option<(f32, f32)>,
     dragging_bar: bool,
     pub show_header: bool,
+    editable: bool,
+    /// Does a pane hold the caret (arrow keys move it) rather than scroll?
+    caret_on: bool,
+    /// Which pane holds the caret: the original (left) or the modified side.
+    active_original: bool,
+    drag_anchor: Option<(bool, usize)>,
+    /// Keep the unchanged run around this modified line open while editing.
+    keep_open_line: Option<usize>,
+    events: Vec<ViewEvent>,
 }
 
 struct Layout {
@@ -119,8 +131,8 @@ impl DiffView {
             font_pt,
             width,
             height,
-            original: Buffer::new(original),
-            modified: Buffer::new(modified),
+            ed_o: Editor::new(original),
+            ed_m: Editor::new(modified),
             original_text: original.to_string(),
             modified_text: modified.to_string(),
             n_original: line_count(original),
@@ -144,8 +156,14 @@ impl DiffView {
             mouse: None,
             dragging_bar: false,
             show_header: true,
+            editable: false,
+            caret_on: false,
+            active_original: false,
+            drag_anchor: None,
+            keep_open_line: None,
+            events: Vec::new(),
         };
-        v.max_cols = longest_line(&v.original).max(longest_line(&v.modified));
+        v.max_cols = longest_line(v.ed_o.buffer()).max(longest_line(v.ed_m.buffer()));
         v.recompute();
         v
     }
@@ -164,8 +182,8 @@ impl DiffView {
                 h
             })
         };
-        self.hl_original = make(&self.original);
-        self.hl_modified = make(&self.modified);
+        self.hl_original = make(self.ed_o.buffer());
+        self.hl_modified = make(self.ed_m.buffer());
     }
 
     pub fn set_theme(&mut self, theme: Theme) {
@@ -191,6 +209,7 @@ impl DiffView {
     pub fn set_mode(&mut self, mode: DiffMode) {
         if self.mode != mode {
             self.mode = mode;
+            self.keep_open_line = None;
             self.expanded.clear();
             self.rebuild_rows();
             self.clamp();
@@ -205,6 +224,7 @@ impl DiffView {
     pub fn set_collapse_unchanged(&mut self, on: bool) {
         if self.collapse != on {
             self.collapse = on;
+            self.keep_open_line = None;
             self.expanded.clear();
             self.rebuild_rows();
             self.clamp();
@@ -234,6 +254,239 @@ impl DiffView {
 
     pub fn scroll_y(&self) -> f32 {
         self.scroll_y
+    }
+
+    // ---- editing ------------------------------------------------------------------
+
+    /// Allow editing the modified side. The caret starts at the top of it.
+    pub fn set_editable(&mut self, on: bool) {
+        self.editable = on;
+        self.caret_on = on;
+        self.active_original = false;
+        if !on {
+            self.keep_open_line = None;
+        }
+    }
+
+    pub fn is_editable(&self) -> bool {
+        self.editable
+    }
+
+    /// Current text of the modified side.
+    pub fn modified_text(&self) -> &str {
+        &self.modified_text
+    }
+
+    pub fn original_text(&self) -> &str {
+        &self.original_text
+    }
+
+    /// Requests for the host (clipboard, save, text changes).
+    pub fn drain_events(&mut self) -> Vec<ViewEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Answer to `ViewEvent::RequestPaste`.
+    pub fn paste(&mut self, text: &str) {
+        if self.editable && !self.active_original {
+            self.edit_modified(Command::Paste(text.to_string()));
+        }
+    }
+
+    /// Text selected in the active pane (what Ctrl+C copies).
+    pub fn selected_text(&self) -> String {
+        let ed = if self.active_original { &self.ed_o } else { &self.ed_m };
+        let s = ed.selections().primary();
+        ed.buffer().slice_to_string(s.start()..s.end())
+    }
+
+    fn edit_modified(&mut self, cmd: Command) {
+        let out = self.ed_m.execute(cmd);
+        if let Some(t) = out.clipboard {
+            self.events.push(ViewEvent::SetClipboard(t));
+        }
+        self.after_modified_change();
+    }
+
+    /// Bring text, highlighting, diff and rows up to date after an edit.
+    fn after_modified_change(&mut self) {
+        let changed = !self.ed_m.doc.take_changes().is_empty();
+        if changed {
+            self.modified_text = self.ed_m.text();
+            self.n_modified = line_count(&self.modified_text);
+            self.hl_modified.reparse_full(self.ed_m.buffer());
+            self.max_cols = self.max_cols.max(longest_line(self.ed_m.buffer()));
+            let caret_line = self.ed_m.buffer().offset_to_position(self.ed_m.selections().primary().head).line;
+            self.keep_open_line = self.collapse.then_some(caret_line);
+            self.current = None;
+            self.recompute();
+            self.events.push(ViewEvent::TextChanged);
+        }
+        self.reveal_caret();
+    }
+
+    /// Replace the modified lines of hunk `h` with the original ones.
+    pub fn revert_hunk(&mut self, h: usize) {
+        if !self.editable {
+            return;
+        }
+        let Some(hunk) = self.diff.hunks.get(h).cloned() else { return };
+        let o = self.ed_o.buffer();
+        let m = self.ed_m.buffer();
+        let lines_text = |b: &Buffer, r: &std::ops::Range<usize>| -> String {
+            if r.is_empty() {
+                return String::new();
+            }
+            b.slice_to_string(b.line_start(r.start)..b.line_end_with_break(r.end - 1))
+        };
+        let mut insert = lines_text(o, &hunk.original);
+        let (start, mut end) = if hunk.modified.is_empty() {
+            let at = if hunk.modified.start >= m.len_lines() { m.len_chars() } else { m.line_start(hunk.modified.start) };
+            (at, at)
+        } else {
+            (m.line_start(hunk.modified.start), m.line_end_with_break(hunk.modified.end - 1))
+        };
+        // appending after a last line without a break needs one first
+        let ends_without_break = m.len_chars() > 0 && m.char_at(m.len_chars() - 1) != Some('\n');
+        if start == m.len_chars() && ends_without_break && !insert.is_empty() {
+            insert = format!("\n{}", insert.trim_end_matches(['\n', '\r']));
+        }
+        if end > m.len_chars() {
+            end = m.len_chars();
+        }
+        let sel = SelectionSet::single(Selection::caret(start + insert.chars().count().min(usize::MAX / 2)));
+        let _ = self.ed_m.doc.apply(vec![Edit::replace(start, end, insert)], Some(sel), EditKind::Other);
+        self.after_modified_change();
+    }
+
+    fn reveal_caret(&mut self) {
+        if !self.caret_on {
+            return;
+        }
+        let l = self.layout();
+        let (ed, original) = if self.active_original { (&self.ed_o, true) } else { (&self.ed_m, false) };
+        let buf = ed.buffer();
+        let head = ed.selections().primary().head;
+        let pos = buf.offset_to_position(head);
+        let row = self.rows.iter().position(|r| {
+            r.kind != DKind::Folded
+                && if original { r.left == Some(pos.line) && (self.mode == DiffMode::SideBySide || r.kind == DKind::Removed || r.kind == DKind::Equal) } else { r.right == Some(pos.line) && !(self.mode == DiffMode::Inline && r.kind == DKind::Removed) }
+        });
+        if let Some(row) = row {
+            let (top, bottom) = (row as f32 * l.line_h, (row + 1) as f32 * l.line_h);
+            if top < self.scroll_y {
+                self.scroll_y = top;
+            } else if bottom > self.scroll_y + l.body.h {
+                self.scroll_y = bottom - l.body.h;
+            }
+        }
+        let vis = buf.visual_column(pos.line, pos.col, TAB) as f32 * l.cell_w;
+        let room = self.text_pane_widths(&l).0 - (8.0 * self.scale).round();
+        if vis < self.scroll_x {
+            self.scroll_x = (vis - 3.0 * l.cell_w).max(0.0);
+        } else if vis + l.cell_w > self.scroll_x + room {
+            self.scroll_x = vis + 4.0 * l.cell_w - room;
+        }
+        self.clamp();
+    }
+
+    /// `(original pane?, gutter, text)` rectangles of the panes.
+    fn text_rects(&self, l: &Layout) -> Vec<(Option<bool>, Rect, Rect)> {
+        let (_, panes) = self.text_pane_widths(l);
+        match self.mode {
+            DiffMode::SideBySide => panes
+                .iter()
+                .enumerate()
+                .map(|(i, pane)| {
+                    let n = digits(if i == 0 { self.n_original } else { self.n_modified });
+                    let g_w = self.gutter_w(l.cell_w, &[n]);
+                    (Some(i == 0), Rect::new(pane.x, pane.y, g_w, pane.h), Rect::new(pane.x + g_w, pane.y, pane.w - g_w, pane.h))
+                })
+                .collect(),
+            DiffMode::Inline => {
+                let g_w = self.gutter_w(l.cell_w, &[digits(self.n_original), digits(self.n_modified)]) + l.cell_w * 2.0;
+                let pane = panes[0];
+                vec![(None, Rect::new(pane.x, pane.y, g_w, pane.h), Rect::new(pane.x + g_w, pane.y, pane.w - g_w, pane.h))]
+            }
+        }
+    }
+
+    /// `(is original, char offset)` under a pixel of the text area.
+    fn hit(&self, l: &Layout, x: f32, y: f32) -> Option<(bool, usize)> {
+        if !l.body.contains(x, y) {
+            return None;
+        }
+        let row = ((y - l.body.y + self.scroll_y) / l.line_h).floor() as usize;
+        let r = self.rows.get(row)?;
+        if r.kind == DKind::Folded {
+            return None;
+        }
+        let rects = self.text_rects(l);
+        let (original, line, text) = match self.mode {
+            DiffMode::SideBySide => {
+                let original = x < rects[0].2.right() + 1.0 && x < rects[1].1.x;
+                let line = if original { r.left } else { r.right }?;
+                (original, line, rects[usize::from(!original)].2)
+            }
+            DiffMode::Inline => {
+                let original = r.kind == DKind::Removed;
+                (original, if original { r.left } else { r.right }?, rects[0].2)
+            }
+        };
+        if x < text.x {
+            return None;
+        }
+        let buf = if original { self.ed_o.buffer() } else { self.ed_m.buffer() };
+        let vis = ((x - (text.x + (8.0 * self.scale).round() - self.scroll_x)) / l.cell_w + 0.5).floor().max(0.0) as usize;
+        Some((original, buf.line_start(line) + buf.col_for_visual(line, vis, TAB)))
+    }
+
+    fn place_caret(&mut self, original: bool, offset: usize, extend: bool) {
+        self.caret_on = true;
+        self.active_original = original;
+        let ed = if original { &mut self.ed_o } else { &mut self.ed_m };
+        let sel = if extend { Selection::new(ed.selections().primary().anchor, offset) } else { Selection::caret(offset) };
+        ed.set_selections(SelectionSet::single(sel));
+    }
+
+    /// Keys that act on the caret/selection. `None` = not handled here.
+    fn edit_key(&mut self, key: Key, mods: Mods) -> Option<bool> {
+        if !self.caret_on {
+            return None;
+        }
+        if key == Key::Escape && mods == Mods::NONE && !self.editable {
+            self.caret_on = false;
+            return Some(true);
+        }
+        if mods == Mods::CTRL && key == Key::Char('v') {
+            if self.editable && !self.active_original {
+                self.events.push(ViewEvent::RequestPaste);
+            }
+            return Some(true);
+        }
+        if mods == Mods::CTRL && key == Key::Char('s') {
+            if self.editable {
+                self.events.push(ViewEvent::Save);
+            }
+            return Some(true);
+        }
+        let table = action_table(self.page_rows() as usize);
+        let Some(Action::Edit(cmd)) = lookup(&table, key, mods) else { return None };
+        let read_only_ok = matches!(cmd, Command::Move { .. } | Command::SelectAll | Command::SelectLine | Command::Copy);
+        if self.active_original || !self.editable {
+            if !read_only_ok {
+                return Some(false);
+            }
+            let ed = if self.active_original { &mut self.ed_o } else { &mut self.ed_m };
+            let out = ed.execute(cmd);
+            if let Some(t) = out.clipboard {
+                self.events.push(ViewEvent::SetClipboard(t));
+            }
+            self.reveal_caret();
+        } else {
+            self.edit_modified(cmd);
+        }
+        Some(true)
     }
 
     // ---- model -----------------------------------------------------------------
@@ -313,7 +566,12 @@ impl DiffView {
             }
         }
         // collapse
-        let ranges = if self.collapse { fold_unchanged(&full, CONTEXT) } else { Vec::new() };
+        let mut ranges = if self.collapse { fold_unchanged(&full, CONTEXT) } else { Vec::new() };
+        if let Some(line) = self.keep_open_line {
+            // the run holding the caret stays open while it is being edited
+            let hit = |r: &std::ops::Range<usize>| full[r.clone()].iter().any(|d| d.right.is_some_and(|m| m + 1 >= line && m <= line + 1));
+            ranges.retain(|r| !hit(r));
+        }
         let mut rows = Vec::with_capacity(full.len());
         let mut at = 0;
         for r in ranges {
@@ -447,14 +705,42 @@ impl DiffView {
                 if self.dragging_bar {
                     self.scroll_to_bar(&l, y);
                 }
+                if let Some((pane, _)) = self.drag_anchor {
+                    if let Some((original, off)) = self.hit(&l, x, y.clamp(l.body.y, l.body.bottom() - 1.0)) {
+                        if original == pane {
+                            self.place_caret(original, off, true);
+                        }
+                    }
+                }
+            }
+            InputEvent::Text(t) => {
+                if self.caret_on && self.editable && !self.active_original {
+                    self.edit_modified(Command::Type(t));
+                } else {
+                    return false;
+                }
             }
             InputEvent::MouseLeave => self.mouse = None,
-            InputEvent::MouseUp { .. } => self.dragging_bar = false,
+            InputEvent::MouseUp { .. } => {
+                self.dragging_bar = false;
+                self.drag_anchor = None;
+            }
             InputEvent::MouseDown { x, y, button: MouseButton::Left, .. } => self.click(&l, x, y),
             InputEvent::Key { key, mods } => return self.key(key, mods),
             _ => return false,
         }
         true
+    }
+
+    /// The hunk whose revert button sits under `x` on display row `row`.
+    fn revert_hit(&self, l: &Layout, x: f32, row: usize) -> Option<usize> {
+        let r = self.rows.get(row)?;
+        let h = r.hunk?;
+        if self.hunk_first_row.get(h) != Some(&row) {
+            return None;
+        }
+        let (_, gutter, _) = self.text_rects(l).into_iter().nth(1)?;
+        (x >= gutter.right() - l.cell_w * 2.0 && x < gutter.right()).then_some(h)
     }
 
     fn scroll_to_bar(&mut self, l: &Layout, y: f32) {
@@ -485,6 +771,17 @@ impl DiffView {
         }
         if l.body.contains(x, y) {
             let row = ((y - l.body.y + self.scroll_y) / l.line_h).floor() as usize;
+            if self.editable && self.mode == DiffMode::SideBySide {
+                if let Some(h) = self.revert_hit(l, x, row) {
+                    self.revert_hunk(h);
+                    return;
+                }
+            }
+            if let Some((original, off)) = self.hit(l, x, y) {
+                self.place_caret(original, off, false);
+                self.drag_anchor = Some((original, off));
+                return;
+            }
             if let Some(r) = self.rows.get(row) {
                 if r.kind == DKind::Folded {
                     let start = r.full_start;
@@ -499,6 +796,9 @@ impl DiffView {
     }
 
     fn key(&mut self, key: Key, mods: Mods) -> bool {
+        if let Some(done) = self.edit_key(key, mods) {
+            return done;
+        }
         let l = self.layout();
         match (key, mods) {
             (Key::F(7), Mods::NONE) => self.next_change(),
@@ -639,8 +939,8 @@ impl DiffView {
         cv.layer(Some(text));
         let shown: Vec<Option<(bool, usize)>> = (a..b).map(|i| pick(&self.rows[i])).collect();
         let lines_of = |side: bool| -> Vec<usize> { shown.iter().flatten().filter(|(o, _)| *o == side).map(|(_, line)| *line).collect() };
-        let spans_o = spans_runs(&self.hl_original, &self.original, &lines_of(true));
-        let spans_m = spans_runs(&self.hl_modified, &self.modified, &lines_of(false));
+        let spans_o = spans_runs(&self.hl_original, self.ed_o.buffer(), &lines_of(true));
+        let spans_m = spans_runs(&self.hl_modified, self.ed_m.buffer(), &lines_of(false));
         let (mut io, mut im) = (0usize, 0usize);
         let x0 = text.x + (8.0 * self.scale).round() - self.scroll_x;
         for (n, i) in (a..b).enumerate() {
@@ -659,10 +959,10 @@ impl DiffView {
             };
             let (buf, sp, map) = if original {
                 io += 1;
-                (&self.original, &spans_o[io - 1], &self.inner_original)
+                (self.ed_o.buffer(), &spans_o[io - 1], &self.inner_original)
             } else {
                 im += 1;
-                (&self.modified, &spans_m[im - 1], &self.inner_modified)
+                (self.ed_m.buffer(), &spans_m[im - 1], &self.inner_modified)
             };
             let colors = self.row_colors(r, original, inline);
             if let Some((bg, _)) = colors {
@@ -683,6 +983,20 @@ impl DiffView {
                     cv.rect(Rect::new(x0 + vis[s] as f32 * l.cell_w, y, w, l.line_h), inner);
                 }
             }
+            let ed = if original { &self.ed_o } else { &self.ed_m };
+            let (ls, le) = (buf.line_start(line), buf.line_end(line));
+            for sel in ed.selections().iter().filter(|s| !s.is_empty()) {
+                if sel.end() <= ls || sel.start() > le {
+                    continue;
+                }
+                let a = sel.start().max(ls) - ls;
+                let b = sel.end().min(le) - ls;
+                let mut w = (vis[b.min(chars.len())] - vis[a.min(chars.len())]) as f32 * l.cell_w;
+                if sel.end() > le {
+                    w += (l.cell_w * 0.6).round().max(2.0);
+                }
+                cv.rect(Rect::new(x0 + vis[a.min(chars.len())] as f32 * l.cell_w, y, w, l.line_h), th.selection);
+            }
             let mut k = 0;
             for (col, &ch) in chars.iter().enumerate() {
                 while k < sp.len() && sp[k].end_col <= col {
@@ -698,6 +1012,13 @@ impl DiffView {
                         _ => th.foreground,
                     };
                     cv.glyph(x, y, ch, color);
+                }
+            }
+            if self.caret_on && original == self.active_original {
+                let head = ed.selections().primary().head;
+                if head >= ls && head <= le {
+                    let col = (head - ls).min(chars.len());
+                    cv.rect(Rect::new(x0 + vis[col] as f32 * l.cell_w, y, (2.0 * self.scale).round().max(1.0), l.line_h), th.cursor);
                 }
             }
         }
@@ -747,6 +1068,9 @@ impl DiffView {
                     cv.text(x + (d - t.len()) as f32 * l.cell_w, y, &t, th.line_number);
                 }
                 x += d as f32 * l.cell_w + (8.0 * s).round();
+            }
+            if side == Some(false) && self.editable && r.hunk.is_some_and(|h| self.hunk_first_row.get(h) == Some(&i)) {
+                cv.glyph(gutter.right() - l.cell_w * 1.2, y, '↶', th.accent);
             }
             if side.is_none() {
                 let mark = match r.kind {

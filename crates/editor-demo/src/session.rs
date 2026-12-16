@@ -91,7 +91,8 @@ impl Session {
         v.set_names(&a.display().to_string(), &b.display().to_string());
         v.set_language(Lang::from_path(b).or_else(|| Lang::from_path(a)));
         self.content = Content::Diff(Box::new(v));
-        self.path = None;
+        // Ctrl+S in an editable diff writes the right-hand file.
+        self.path = Some(b.to_path_buf());
     }
 
     pub fn set_light(&mut self, light: bool) {
@@ -163,7 +164,8 @@ impl Session {
                 }
                 t
             }
-            Content::Diff(_) => "Diff — Kodemill Editor".to_string(),
+            Content::Diff(_) if self.message.is_empty() => "Diff — Kodemill Editor".to_string(),
+            Content::Diff(_) => format!("Diff — Kodemill Editor — {}", self.message),
         }
     }
 
@@ -197,14 +199,18 @@ impl Session {
     }
 
     fn process_events(&mut self) {
-        let Content::Edit(view) = &mut self.content else { return };
-        for ev in view.drain_events() {
+        let events = match &mut self.content {
+            Content::Edit(v) => v.drain_events(),
+            Content::Diff(v) => v.drain_events(),
+        };
+        for ev in events {
             match ev {
                 ViewEvent::SetClipboard(t) => self.set_clip(t),
                 ViewEvent::RequestPaste => {
                     let t = self.get_clip();
-                    if let Content::Edit(v) = &mut self.content {
-                        v.paste(&t);
+                    match &mut self.content {
+                        Content::Edit(v) => v.paste(&t),
+                        Content::Diff(v) => v.paste(&t),
                     }
                 }
                 ViewEvent::TextChanged => self.lsp.text_changed(),
@@ -226,6 +232,14 @@ impl Session {
     }
 
     fn save(&mut self) {
+        if let Content::Diff(v) = &self.content {
+            let Some(path) = self.path.clone().filter(|_| v.is_editable()) else { return };
+            match std::fs::write(&path, v.modified_text()) {
+                Ok(()) => self.message = format!("saved {}", path.display()),
+                Err(e) => self.message = format!("save failed: {e}"),
+            }
+            return;
+        }
         let Content::Edit(view) = &mut self.content else { return };
         let Some(path) = self.path.clone() else {
             self.message = "no file name: start the demo with a path to save".into();
