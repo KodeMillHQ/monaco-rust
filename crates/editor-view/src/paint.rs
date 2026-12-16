@@ -104,6 +104,18 @@ pub(crate) fn fit(s: &str, max: usize) -> String {
     out
 }
 
+/// One display row of the viewport: a buffer line, or one wrapped piece of it.
+#[derive(Clone, Copy, Debug)]
+struct VRow {
+    line: usize,
+    y: f32,
+    seg: crate::wrap::Seg,
+    /// Index of the segment within its line (0 = first row).
+    si: usize,
+    /// Is this the last row of its line?
+    last: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct FindRects {
     pub widget: Rect,
@@ -255,12 +267,27 @@ impl EditorView {
         Frame { width: self.width.round() as u32, height: self.height.round() as u32, clear: self.theme.background, layers: cv.finish() }
     }
 
-    /// (line, y) for every shown row in the viewport.
-    fn visible_lines(&self, g: &Geometry) -> Vec<(usize, f32)> {
+    /// Every display row in the viewport, top to bottom.
+    fn visible_rows(&self, g: &Geometry) -> Vec<VRow> {
         let rows = self.total_rows();
         let first = (self.scroll_y / g.line_h).floor() as usize;
         let last = (((self.scroll_y + g.text.h) / g.line_h).ceil() as usize).min(rows);
-        (first..last).map(|r| (self.folds.row_to_line(r), g.text.y + r as f32 * g.line_h - self.scroll_y)).collect()
+        self.rows_between(first, last, |r| g.text.y + r as f32 * g.line_h - self.scroll_y)
+    }
+
+    fn rows_between(&self, first: usize, last: usize, y_of: impl Fn(usize) -> f32) -> Vec<VRow> {
+        let mut out = Vec::with_capacity(last.saturating_sub(first));
+        let mut cache: Option<(usize, Vec<crate::wrap::Seg>)> = None;
+        for r in first..last {
+            let (line, si) = self.row_line_seg(r);
+            if cache.as_ref().map(|c| c.0) != Some(line) {
+                cache = Some((line, self.line_segs(line)));
+            }
+            let segs = &cache.as_ref().unwrap().1;
+            let si = si.min(segs.len() - 1);
+            out.push(VRow { line, y: y_of(r), seg: segs[si], si, last: si + 1 == segs.len() });
+        }
+        out
     }
 
     /// Highlight spans for the given lines, fetched in contiguous runs.
@@ -268,9 +295,21 @@ impl EditorView {
         spans_runs(&self.highlighter, self.editor.buffer(), lines)
     }
 
-    fn vis_x(&self, g: &Geometry, line: usize, col: usize) -> f32 {
-        let vis = self.editor.buffer().visual_column(line, col, self.editor.config.tab_size);
-        g.text.x + g.text_pad - self.scroll_x + vis as f32 * g.cell_w
+    /// x of char column `col` of `row`'s line, as drawn on that row.
+    fn row_x(&self, g: &Geometry, row: &VRow, col: usize) -> f32 {
+        let vis = self.editor.buffer().visual_column(row.line, col, self.editor.config.tab_size);
+        g.text.x + g.text_pad - self.scroll_x + (row.seg.indent + vis.saturating_sub(row.seg.start_vis)) as f32 * g.cell_w
+    }
+
+    /// The part of the line range `a..b` (char columns) that this row shows.
+    fn clip(row: &VRow, a: usize, b: usize) -> Option<(usize, usize)> {
+        let (a, b) = (a.max(row.seg.start_col), b.min(row.seg.end_col));
+        (a <= b).then_some((a, b))
+    }
+
+    /// The row that draws char column `col` of `line`.
+    fn row_for<'a>(rows: &'a [VRow], line: usize, col: usize) -> Option<&'a VRow> {
+        rows.iter().find(|r| r.line == line && col >= r.seg.start_col && (col < r.seg.end_col || r.last))
     }
 
     fn paint_text_area(&self, cv: &mut Canvas, g: &Geometry) {
@@ -278,11 +317,12 @@ impl EditorView {
         let buf = self.editor.buffer();
         let tab = self.editor.config.tab_size;
         cv.layer(Some(g.text));
-        let vis = self.visible_lines(g);
+        let vis = self.visible_rows(g);
         if vis.is_empty() {
             return;
         }
-        let lines: Vec<usize> = vis.iter().map(|v| v.0).collect();
+        let mut lines: Vec<usize> = vis.iter().map(|v| v.line).collect();
+        lines.dedup();
         let spans = self.spans_for(&lines);
         let sels = self.editor.selections();
         let focused = self.window_focused;
@@ -292,10 +332,11 @@ impl EditorView {
         let cw = g.cell_w;
         let right = g.text.right();
 
-        // current line
-        for &(line, y) in &vis {
-            if sels.iter().any(|s| s.is_empty() && buf.offset_to_position(s.head).line == line) {
-                cv.rect(Rect::new(g.text.x, y, g.text.w, g.line_h), th.line_highlight);
+        // current line (every row of a wrapped line)
+        let caret_lines: Vec<usize> = sels.iter().filter(|s| s.is_empty()).map(|s| buf.offset_to_position(s.head).line).collect();
+        for r in &vis {
+            if caret_lines.contains(&r.line) {
+                cv.rect(Rect::new(g.text.x, r.y, g.text.w, g.line_h), th.line_highlight);
             }
         }
 
@@ -303,19 +344,26 @@ impl EditorView {
         if self.options.word_highlight && !sels.is_multi() {
             let s = sels.primary();
             if let Some((a, b)) = if s.is_empty() { editor_core::word_at(buf, s.head) } else { None } {
-                let word = buf.slice_to_string(a..b);
-                for &(line, y) in &vis {
-                    let text = buf.line_text(line);
-                    let chars: Vec<char> = text.chars().collect();
-                    let w: Vec<char> = word.chars().collect();
-                    let mut i = 0;
-                    while i + w.len() <= chars.len() {
+                let word: Vec<char> = buf.slice_to_string(a..b).chars().collect();
+                let mut cached: Option<(usize, Vec<char>)> = None;
+                for r in &vis {
+                    if cached.as_ref().map(|c| c.0) != Some(r.line) {
+                        cached = Some((r.line, buf.line_text(r.line).chars().collect()));
+                    }
+                    let chars = &cached.as_ref().unwrap().1;
+                    let w = &word;
+                    let mut i = r.seg.start_col.saturating_sub(w.len().saturating_sub(1));
+                    while i + w.len() <= chars.len() && i < r.seg.end_col {
                         let hit = chars[i..i + w.len()] == w[..]
                             && (i == 0 || !editor_core::motion::is_word_char(chars[i - 1]))
                             && chars.get(i + w.len()).is_none_or(|c| !editor_core::motion::is_word_char(*c));
-                        if hit && buf.line_start(line) + i != a {
-                            let (xa, xb) = (self.vis_x(g, line, i), self.vis_x(g, line, i + w.len()));
-                            cv.rect(Rect::new(xa, y, xb - xa, g.line_h), th.word_highlight);
+                        if hit && buf.line_start(r.line) + i != a {
+                            if let Some((ca, cb)) = Self::clip(r, i, i + w.len()) {
+                                if cb > ca {
+                                    let (xa, xb) = (self.row_x(g, r, ca), self.row_x(g, r, cb));
+                                    cv.rect(Rect::new(xa, r.y, xb - xa, g.line_h), th.word_highlight);
+                                }
+                            }
                             i += w.len();
                         } else {
                             i += 1;
@@ -332,11 +380,17 @@ impl EditorView {
             let cur = sels.primary();
             for m in ms[start..].iter().take_while(|m| m.start < last_off) {
                 let line = buf.offset_to_position(m.start).line;
-                let Some(&(_, y)) = vis.iter().find(|v| v.0 == line) else { continue };
                 let ls = buf.line_start(line);
-                let (xa, xb) = (self.vis_x(g, line, m.start - ls), self.vis_x(g, line, (m.end - ls).min(buf.line_len(line))));
+                let (ma, mb) = (m.start - ls, (m.end - ls).min(buf.line_len(line)));
                 let color = if m.start == cur.start() && m.end == cur.end() { th.find_match_current } else { th.find_match };
-                cv.rect(Rect::new(xa, y, (xb - xa).max(cw * 0.5), g.line_h), color);
+                for r in vis.iter().filter(|r| r.line == line) {
+                    let Some((ca, cb)) = Self::clip(r, ma, mb) else { continue };
+                    if cb <= ca && !(ca == ma && ma == mb) {
+                        continue;
+                    }
+                    let (xa, xb) = (self.row_x(g, r, ca), self.row_x(g, r, cb));
+                    cv.rect(Rect::new(xa, r.y, (xb - xa).max(cw * 0.5), g.line_h), color);
+                }
             }
         }
 
@@ -346,19 +400,21 @@ impl EditorView {
             if s.end() < first_off || s.start() > last_off {
                 continue;
             }
-            for &(line, y) in &vis {
+            for r in &vis {
+                let line = r.line;
                 let (ls, le, lb) = (buf.line_start(line), buf.line_end(line), buf.line_end_with_break(line));
                 if s.end() <= ls || s.start() >= lb.max(ls + 1) && s.start() > le {
                     continue;
                 }
                 let a = s.start().max(ls) - ls;
                 let b = s.end().min(le) - ls;
-                let (xa, mut xb) = (self.vis_x(g, line, a), self.vis_x(g, line, b));
-                if s.end() > le && s.start() <= le && lb > le || (s.end() > le && le == ls && s.start() <= ls) {
+                let Some((ca, cb)) = Self::clip(r, a, b) else { continue };
+                let (xa, mut xb) = (self.row_x(g, r, ca), self.row_x(g, r, cb));
+                if r.last && (s.end() > le && s.start() <= le && lb > le || (s.end() > le && le == ls && s.start() <= ls)) {
                     xb += (cw * 0.6).round().max(2.0);
                 }
                 if xb > xa {
-                    cv.rect(Rect::new(xa, y, xb - xa, g.line_h), sel_color);
+                    cv.rect(Rect::new(xa, r.y, xb - xa, g.line_h), sel_color);
                 }
             }
         }
@@ -368,11 +424,11 @@ impl EditorView {
             if let Some((a, b)) = self.bracket_pair(sels.primary().head) {
                 for off in [a, b] {
                     let p = buf.offset_to_position(off);
-                    if let Some(&(_, y)) = vis.iter().find(|v| v.0 == p.line) {
-                        let x = self.vis_x(g, p.line, p.col);
-                        let r = Rect::new(x, y, cw, g.line_h);
-                        cv.rect(r, th.bracket_match_bg);
-                        cv.border(r, 1.0f32.max(self.scale.round()), th.bracket_match_border);
+                    if let Some(r) = Self::row_for(&vis, p.line, p.col) {
+                        let x = self.row_x(g, r, p.col);
+                        let rc = Rect::new(x, r.y, cw, g.line_h);
+                        cv.rect(rc, th.bracket_match_bg);
+                        cv.border(rc, 1.0f32.max(self.scale.round()), th.bracket_match_border);
                     }
                 }
             }
@@ -382,39 +438,54 @@ impl EditorView {
         if self.options.indent_guides {
             let caret_line = buf.offset_to_position(sels.primary().head).line;
             let active_indent = self.indent_of_line(caret_line, tab);
-            for &(line, y) in &vis {
-                let ind = self.indent_of_line(line, tab);
+            let mut ind_cache: Option<(usize, usize)> = None;
+            for r in &vis {
+                let ind = match ind_cache {
+                    Some((l, i)) if l == r.line => i,
+                    _ => {
+                        let i = self.indent_of_line(r.line, tab);
+                        ind_cache = Some((r.line, i));
+                        i
+                    }
+                };
+                // continuation rows only carry guides inside their own indent
+                let limit = if r.si == 0 { ind } else { ind.min(r.seg.indent) };
                 let mut c = tab;
-                while c < ind {
+                while c < limit {
                     let x = x0 + c as f32 * cw;
-                    let color = if c == active_indent.saturating_sub(tab) && active_indent > 0 && line_in_block(self, caret_line, line, c, tab) { th.indent_guide_active } else { th.indent_guide };
-                    cv.rect(Rect::new(x, y, 1.0f32.max(self.scale.floor()), g.line_h), color);
+                    let color = if c == active_indent.saturating_sub(tab) && active_indent > 0 && line_in_block(self, caret_line, r.line, c, tab) { th.indent_guide_active } else { th.indent_guide };
+                    cv.rect(Rect::new(x, r.y, 1.0f32.max(self.scale.floor()), g.line_h), color);
                     c += tab;
                 }
             }
         }
 
         // text
-        let ascent_pad = 0.0;
-        for (i, &(line, y)) in vis.iter().enumerate() {
-            let text = buf.line_text(line);
-            let mut vis_col = 0usize;
+        let mut li = 0usize;
+        let mut prev_line = vis[0].line;
+        for r in &vis {
+            if r.line != prev_line {
+                li += 1;
+                prev_line = r.line;
+            }
+            let text = buf.line_text(r.line);
+            let mut vis_col = r.seg.start_vis;
             let mut si = 0;
-            for (col, ch) in text.chars().enumerate() {
-                while si < spans[i].len() && spans[i][si].end_col <= col {
+            for (col, ch) in text.chars().enumerate().skip(r.seg.start_col).take(r.seg.end_col - r.seg.start_col) {
+                while si < spans[li].len() && spans[li][si].end_col <= col {
                     si += 1;
                 }
                 let w = if ch == '\t' { tab - vis_col % tab } else { ch.width().unwrap_or(0) };
-                let x = x0 + vis_col as f32 * cw;
+                let x = x0 + (r.seg.indent + vis_col - r.seg.start_vis) as f32 * cw;
                 if x > right {
                     break;
                 }
                 if x + w as f32 * cw >= g.text.x && !ch.is_whitespace() && w > 0 {
-                    let color = match spans[i].get(si) {
+                    let color = match spans[li].get(si) {
                         Some(sp) if sp.start_col <= col => th.token_color(sp.kind),
                         _ => th.foreground,
                     };
-                    cv.glyph(x, y + ascent_pad, ch, color);
+                    cv.glyph(x, r.y, ch, color);
                 }
                 vis_col += w;
             }
@@ -431,27 +502,28 @@ impl EditorView {
                 Severity::Info => th.info,
                 Severity::Hint => th.hint,
             };
-            for &(line, y) in &vis {
-                let (ls, le) = (buf.line_start(line), buf.line_end(line));
+            for r in &vis {
+                let (ls, le) = (buf.line_start(r.line), buf.line_end(r.line));
                 let (a, b) = (d.start.max(ls), d.end.min(le).max(d.start.max(ls) + usize::from(d.end <= d.start)));
                 if b <= a || a > le || d.start > le || d.end < ls {
                     continue;
                 }
-                let (xa, xb) = (self.vis_x(g, line, a - ls), self.vis_x(g, line, (b - ls).min(buf.line_len(line))).max(self.vis_x(g, line, a - ls) + cw));
-                self.squiggle(cv, xa, xb, y + g.line_h - 3.0 * self.scale.max(1.0), color);
+                let Some((ca, cb)) = Self::clip(r, a - ls, (b - ls).min(buf.line_len(r.line))) else { continue };
+                let xa = self.row_x(g, r, ca);
+                let xb = self.row_x(g, r, cb).max(xa + cw);
+                self.squiggle(cv, xa, xb, r.y + g.line_h - 3.0 * self.scale.max(1.0), color);
             }
         }
 
         // IME preedit
         if !self.preedit.is_empty() {
-            let p = sels.primary().head;
-            let pos = buf.offset_to_position(p);
-            if let Some(&(_, y)) = vis.iter().find(|v| v.0 == pos.line) {
-                let x = self.vis_x(g, pos.line, pos.col);
+            let pos = buf.offset_to_position(sels.primary().head);
+            if let Some(r) = Self::row_for(&vis, pos.line, pos.col) {
+                let x = self.row_x(g, r, pos.col);
                 let w = text_cells(&self.preedit) as f32 * cw;
-                cv.rect(Rect::new(x, y, w, g.line_h), th.background);
-                let end = cv.text(x, y, &self.preedit, th.foreground);
-                cv.rect(Rect::new(x, y + g.line_h - 2.0, end - x, 1.0f32.max(self.scale.floor())), th.foreground);
+                cv.rect(Rect::new(x, r.y, w, g.line_h), th.background);
+                let end = cv.text(x, r.y, &self.preedit, th.foreground);
+                cv.rect(Rect::new(x, r.y + g.line_h - 2.0, end - x, 1.0f32.max(self.scale.floor())), th.foreground);
             }
         }
 
@@ -460,12 +532,12 @@ impl EditorView {
             let cw_px = (2.0 * self.scale).round().max(1.0);
             for s in sels.iter() {
                 let pos = buf.offset_to_position(s.head);
-                if let Some(&(_, y)) = vis.iter().find(|v| v.0 == pos.line) {
-                    let mut x = self.vis_x(g, pos.line, pos.col);
+                if let Some(r) = Self::row_for(&vis, pos.line, pos.col) {
+                    let mut x = self.row_x(g, r, pos.col);
                     if !self.preedit.is_empty() && std::ptr::eq(s, sels.primary()) {
                         x += text_cells(&self.preedit) as f32 * cw;
                     }
-                    cv.rect(Rect::new(x, y, cw_px, g.line_h), th.cursor);
+                    cv.rect(Rect::new(x, r.y, cw_px, g.line_h), th.cursor);
                 }
             }
         }
@@ -503,7 +575,8 @@ impl EditorView {
         cv.rect(g.gutter, th.gutter_bg);
         let caret_lines: Vec<usize> = self.editor.selections().iter().map(|s| buf.offset_to_position(s.head).line).collect();
         let hovering = self.mouse.is_some_and(|(x, y)| g.gutter.contains(x, y));
-        for (line, y) in self.visible_lines(g) {
+        for r in self.visible_rows(g).into_iter().filter(|r| r.si == 0) {
+            let (line, y) = (r.line, r.y);
             if self.options.line_numbers {
                 let s = (line + 1).to_string();
                 let w = s.len() as f32 * g.cell_w;
@@ -544,15 +617,24 @@ impl EditorView {
         let rows = self.total_rows();
         let first = (off / lh).floor() as usize;
         let last = (((off + m.h) / lh).ceil() as usize).min(rows);
-        let lines: Vec<usize> = (first..last).map(|r| self.folds.row_to_line(r)).collect();
+        let rows = self.rows_between(first, last, |r| m.y + r as f32 * lh - off);
+        let mut lines: Vec<usize> = rows.iter().map(|r| r.line).collect();
+        lines.dedup();
         let spans = self.spans_for(&lines);
         let cw = (1.0 * self.scale).max(1.0);
         let max_cols = (((m.w - 8.0 * self.scale) / cw) as usize).min(160);
         let tab = self.editor.config.tab_size;
-        for (i, &line) in lines.iter().enumerate() {
-            let y = m.y + (first + i) as f32 * lh - off;
-            let text = buf.line_text(line);
-            let mut vis = 0usize;
+        let mut li = 0usize;
+        let mut prev_line = rows.first().map_or(0, |r| r.line);
+        for r in &rows {
+            if r.line != prev_line {
+                li += 1;
+                prev_line = r.line;
+            }
+            let y = r.y;
+            let text = buf.line_text(r.line);
+            let mut vis = r.seg.indent;
+            let mut abs = r.seg.start_vis;
             let mut run: Option<(usize, usize, Color)> = None;
             let mut si = 0;
             let flush = |cv: &mut Canvas, run: &mut Option<(usize, usize, Color)>| {
@@ -560,18 +642,18 @@ impl EditorView {
                     cv.rect(Rect::new(m.x + 4.0 * self.scale + a as f32 * cw, y, (b - a) as f32 * cw, lh * 0.7), c.with_alpha(190));
                 }
             };
-            for (col, ch) in text.chars().enumerate() {
+            for (col, ch) in text.chars().enumerate().skip(r.seg.start_col).take(r.seg.end_col - r.seg.start_col) {
                 if vis >= max_cols {
                     break;
                 }
-                while si < spans[i].len() && spans[i][si].end_col <= col {
+                while si < spans[li].len() && spans[li][si].end_col <= col {
                     si += 1;
                 }
-                let w = if ch == '\t' { tab - vis % tab } else { ch.width().unwrap_or(0) };
+                let w = if ch == '\t' { tab - abs % tab } else { ch.width().unwrap_or(0) };
                 if ch.is_whitespace() || w == 0 {
                     flush(cv, &mut run);
                 } else {
-                    let color = match spans[i].get(si) {
+                    let color = match spans[li].get(si) {
                         Some(sp) if sp.start_col <= col => th.token_color(sp.kind),
                         _ => th.foreground.with_alpha(150),
                     };
@@ -584,6 +666,7 @@ impl EditorView {
                     }
                 }
                 vis += w;
+                abs += w;
             }
             flush(cv, &mut run);
         }

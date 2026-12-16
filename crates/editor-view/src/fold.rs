@@ -62,9 +62,16 @@ pub struct FoldState {
     collapsed: Vec<usize>,
     /// Hidden line spans (start+1..=end), sorted and non-overlapping.
     hidden: Vec<(usize, usize)>,
+    /// Bumped whenever the hidden spans are rebuilt, so caches can tell.
+    rev: u64,
 }
 
 impl FoldState {
+    /// Changes whenever the set of hidden lines may have changed.
+    pub fn revision(&self) -> u64 {
+        self.rev
+    }
+
     pub fn ranges(&self) -> &[FoldRange] {
         &self.ranges
     }
@@ -92,6 +99,7 @@ impl FoldState {
     }
 
     fn rebuild(&mut self) {
+        self.rev += 1;
         self.hidden.clear();
         let mut covered_to = 0usize;
         for &s in &self.collapsed {

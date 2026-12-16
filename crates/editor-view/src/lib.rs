@@ -10,6 +10,7 @@ pub mod raster;
 pub mod paint;
 pub mod theme;
 pub mod view;
+pub mod wrap;
 pub mod widgets;
 
 pub use frame::{Color, Frame, GlyphStyle, Item, Layer, Rect};

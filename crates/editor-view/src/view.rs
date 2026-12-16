@@ -6,6 +6,7 @@ use crate::glyphs::GlyphCache;
 use crate::input::{Action, InputEvent, Key, Mods, MouseButton, action_table, describe_keys, lookup};
 use crate::theme::Theme;
 use crate::widgets::*;
+use crate::wrap::{Seg, WrapMap};
 use crate::frame::Rect;
 use editor_core::{Assoc, Command, Edit, EditKind, Editor, FindOptions, Motion, Selection, SelectionSet, map_offset, parse_goto, word_at};
 use editor_syntax::{Highlighter, Lang};
@@ -40,6 +41,8 @@ pub struct ViewOptions {
     pub status_bar: bool,
     pub read_only: bool,
     pub cursor_blink: bool,
+    /// Wrap long lines at the width of the view instead of scrolling sideways.
+    pub word_wrap: bool,
     pub font_pt: f32,
 }
 
@@ -55,6 +58,7 @@ impl Default for ViewOptions {
             status_bar: true,
             read_only: false,
             cursor_blink: true,
+            word_wrap: false,
             font_pt: 14.0,
         }
     }
@@ -128,6 +132,8 @@ pub struct EditorView {
     pub(crate) fold_anchors: Vec<usize>,
     pub(crate) derived_version: Option<u64>,
     pub(crate) max_line_len: usize,
+    /// Row layout while soft wrap is on (folds and wrapped lines together).
+    pub(crate) wrap: Option<WrapMap>,
     pub find: Option<FindWidget>,
     pub(crate) find_memory: Option<(String, FindOptions)>,
     pub picker: Option<Picker>,
@@ -151,6 +157,8 @@ pub struct EditorView {
     pub(crate) events: Vec<ViewEvent>,
 }
 
+/// Soft wrap is not offered past this many lines (the row map is rebuilt per edit).
+const MAX_WRAP_LINES: usize = 200_000;
 const HOVER_DELAY: Duration = Duration::from_millis(450);
 const DOUBLE_CLICK: Duration = Duration::from_millis(450);
 
@@ -175,6 +183,7 @@ impl EditorView {
             fold_anchors: Vec::new(),
             derived_version: None,
             max_line_len: 0,
+            wrap: None,
             find: None,
             find_memory: None,
             picker: None,
@@ -246,12 +255,14 @@ impl EditorView {
     pub fn set_size(&mut self, width: f32, height: f32) {
         self.width = width;
         self.height = height;
+        self.sync_layout();
         self.clamp_scroll();
     }
 
     pub fn set_scale(&mut self, scale: f32) {
         self.scale = scale;
         self.glyphs.set_font_size((self.options.font_pt * scale).round());
+        self.sync_layout();
         self.clamp_scroll();
     }
 
@@ -297,11 +308,87 @@ impl EditorView {
     }
 
     fn content_width(&self, cell_w: f32, pad: f32) -> f32 {
+        if self.wrap_active() {
+            return 0.0;
+        }
         (self.max_line_len as f32 + 4.0) * cell_w + pad
     }
 
+    // ---- rows: folds and soft wrap ---------------------------------------------------
+
+    /// Is soft wrap on (and possible for this document)?
+    pub fn wrap_active(&self) -> bool {
+        self.options.word_wrap && self.editor.buffer().len_lines() <= MAX_WRAP_LINES
+    }
+
+    /// Columns available to a wrapped row.
+    fn wrap_cols(&self) -> usize {
+        let g = self.geometry();
+        (((g.text.w - g.text_pad) / g.cell_w).floor() as usize).saturating_sub(1).max(8)
+    }
+
+    /// Bring the row layout in line with the text, folds and width.
+    pub(crate) fn sync_layout(&mut self) {
+        if !self.wrap_active() {
+            self.wrap = None;
+            return;
+        }
+        let cols = self.wrap_cols();
+        let tab = self.editor.config.tab_size;
+        let buf = self.editor.buffer();
+        let fresh = self.wrap.as_ref().is_some_and(|w| w.is_current(buf.version(), self.folds.revision(), cols, tab));
+        if !fresh {
+            self.wrap = Some(WrapMap::build(buf, &self.folds, cols, tab));
+        }
+    }
+
     pub fn total_rows(&self) -> usize {
-        self.folds.row_count(self.editor.buffer().len_lines())
+        match &self.wrap {
+            Some(w) if self.options.word_wrap => w.row_count(),
+            _ => self.folds.row_count(self.editor.buffer().len_lines()),
+        }
+    }
+
+    /// The `(line, segment)` shown on display row `row`.
+    pub fn row_line_seg(&self, row: usize) -> (usize, usize) {
+        let last = self.editor.buffer().len_lines().saturating_sub(1);
+        match &self.wrap {
+            Some(w) if self.options.word_wrap => {
+                let (l, sg) = w.row_to_line_seg(row);
+                (l.min(last), sg)
+            }
+            _ => (self.folds.row_to_line(row).min(last), 0),
+        }
+    }
+
+    /// First display row of `line` (a folded-away line maps to its header).
+    pub fn line_row(&self, line: usize) -> usize {
+        match &self.wrap {
+            Some(w) if self.options.word_wrap => {
+                let line = if self.folds.is_hidden(line) { self.folds.row_to_line(self.folds.line_to_row(line)) } else { line };
+                w.line_first_row(line)
+            }
+            _ => self.folds.line_to_row(line),
+        }
+    }
+
+    /// Display rows of `line`: one segment unless soft wrap splits it.
+    pub fn line_segs(&self, line: usize) -> Vec<Seg> {
+        match &self.wrap {
+            Some(w) if self.options.word_wrap => w.segs(self.editor.buffer(), line),
+            _ => vec![Seg { start_col: 0, end_col: self.editor.buffer().line_len(line), start_vis: 0, indent: 0 }],
+        }
+    }
+
+    /// Display row and segment holding `offset`.
+    pub fn row_of_offset(&self, offset: usize) -> (usize, Seg) {
+        let p = self.editor.buffer().offset_to_position(offset);
+        let segs = self.line_segs(p.line);
+        let i = match &self.wrap {
+            Some(w) if self.options.word_wrap => w.seg_of_col(p.line, p.col).min(segs.len() - 1),
+            _ => 0,
+        };
+        (self.line_row(p.line) + i, segs[i])
     }
 
     pub(crate) fn max_scroll_y(&self, g: &Geometry) -> f32 {
@@ -336,9 +423,16 @@ impl EditorView {
     pub fn offset_at(&self, x: f32, y: f32) -> usize {
         let g = self.geometry();
         let buf = self.editor.buffer();
-        let line = self.folds.row_to_line(self.row_at_y(y)).min(buf.len_lines() - 1);
-        let vis = ((x - (g.text.x + g.text_pad - self.scroll_x)) / g.cell_w + 0.5).floor().max(0.0) as usize;
-        buf.line_start(line) + buf.col_for_visual(line, vis, self.editor.config.tab_size)
+        let (line, si) = self.row_line_seg(self.row_at_y(y));
+        let segs = self.line_segs(line);
+        let seg = segs[si.min(segs.len() - 1)];
+        let cells = ((x - (g.text.x + g.text_pad - self.scroll_x)) / g.cell_w + 0.5).floor().max(0.0) as usize;
+        let vis = seg.start_vis + cells.saturating_sub(seg.indent);
+        let last_seg = si + 1 >= segs.len();
+        // A caret at the end of a wrapped row would draw at the start of the next one.
+        let hi = if last_seg { seg.end_col } else { seg.end_col.saturating_sub(1).max(seg.start_col) };
+        let col = buf.col_for_visual(line, vis, self.editor.config.tab_size).clamp(seg.start_col, hi);
+        buf.line_start(line) + col
     }
 
     /// Top-left pixel of the cell at `offset` (screen coordinates).
@@ -347,8 +441,9 @@ impl EditorView {
         let buf = self.editor.buffer();
         let p = buf.offset_to_position(offset);
         let vis = buf.visual_column(p.line, p.col, self.editor.config.tab_size);
-        let row = self.folds.line_to_row(p.line);
-        (g.text.x + g.text_pad - self.scroll_x + vis as f32 * g.cell_w, g.text.y + row as f32 * g.line_h - self.scroll_y)
+        let (row, seg) = self.row_of_offset(offset);
+        let cells = seg.indent + vis.saturating_sub(seg.start_vis);
+        (g.text.x + g.text_pad - self.scroll_x + cells as f32 * g.cell_w, g.text.y + row as f32 * g.line_h - self.scroll_y)
     }
 
     pub fn caret_rect(&self) -> Rect {
@@ -368,16 +463,23 @@ impl EditorView {
         if self.folds.reveal(line) {
             self.sync_fold_anchors();
         }
+        self.sync_layout();
         let g = self.geometry();
         let p = self.editor.buffer().offset_to_position(offset);
-        let row = self.folds.line_to_row(p.line) as f32;
+        let (row, seg) = self.row_of_offset(offset);
+        let row = row as f32;
         let (top, bottom) = (row * g.line_h, (row + 1.0) * g.line_h);
         if top < self.scroll_y {
             self.scroll_y = top;
         } else if bottom > self.scroll_y + g.text.h {
             self.scroll_y = bottom - g.text.h;
         }
-        let vis = self.editor.buffer().visual_column(p.line, p.col, self.editor.config.tab_size) as f32;
+        if self.wrap_active() {
+            self.scroll_x = 0.0;
+            self.clamp_scroll();
+            return;
+        }
+        let vis = (self.editor.buffer().visual_column(p.line, p.col, self.editor.config.tab_size) + seg.indent).saturating_sub(seg.start_vis) as f32;
         let x = vis * g.cell_w;
         let slack = 3.0 * g.cell_w;
         if x < self.scroll_x {
@@ -418,6 +520,7 @@ impl EditorView {
         if let Some(f) = self.find.as_mut() {
             f.session.refresh(self.editor.buffer());
         }
+        self.sync_layout();
     }
 
     /// For documents too large to scan, widen the content to the longest line
@@ -589,6 +692,13 @@ impl EditorView {
 
     /// Feed one event. Returns true if the view needs repainting.
     pub fn handle(&mut self, ev: InputEvent) -> bool {
+        self.sync_layout();
+        self.dispatch(ev);
+        self.sync_layout();
+        true
+    }
+
+    fn dispatch(&mut self, ev: InputEvent) {
         match ev {
             InputEvent::Key { key, mods } => self.on_key(key, mods),
             InputEvent::Text(s) => self.on_text(&s),
@@ -607,7 +717,6 @@ impl EditorView {
                 self.blink_epoch = self.now;
             }
         }
-        true
     }
 
     fn on_text(&mut self, s: &str) {
@@ -713,6 +822,9 @@ impl EditorView {
     pub fn run_action(&mut self, a: Action) {
         self.hover = None;
         match a {
+            Action::Edit(Command::Move { motion, select }) if self.wrap_active() && self.wrap_move(motion, select) => {
+                self.after_edit_command();
+            }
             Action::Edit(cmd) => {
                 let mutating = !matches!(cmd, Command::Move { .. } | Command::SelectAll | Command::SelectLine | Command::Copy | Command::AddCursorAbove | Command::AddCursorBelow | Command::AddNextOccurrence | Command::SelectAllOccurrences | Command::CursorsAtLineEnds | Command::CollapseCursors);
                 if mutating && self.options.read_only && !matches!(cmd, Command::Undo | Command::Redo) {
@@ -762,6 +874,12 @@ impl EditorView {
                 self.sync_fold_anchors();
             }
             Action::GotoBracket => self.goto_bracket(),
+            Action::ToggleWordWrap => {
+                self.options.word_wrap = !self.options.word_wrap;
+                self.scroll_x = 0.0;
+                self.sync_layout();
+                self.reveal_caret();
+            }
             Action::ToggleMinimap => self.options.minimap = !self.options.minimap,
             Action::ToggleIndentGuides => self.options.indent_guides = !self.options.indent_guides,
             Action::ToggleLineNumbers => self.options.line_numbers = !self.options.line_numbers,
@@ -818,6 +936,62 @@ impl EditorView {
         }
     }
 
+    /// Caret movement that follows display rows instead of buffer lines.
+    /// Returns false for motions that wrapping does not change.
+    fn wrap_move(&mut self, motion: Motion, select: bool) -> bool {
+        if !matches!(motion, Motion::Up(_) | Motion::Down(_) | Motion::LineStartSmart | Motion::LineEnd) {
+            return false;
+        }
+        let tab = self.editor.config.tab_size;
+        let total = self.total_rows();
+        let sels = self.editor.selections().clone();
+        let mut out = Vec::with_capacity(sels.len());
+        for s in sels.iter() {
+            let head = s.head.min(self.editor.buffer().len_chars());
+            let (row, seg) = self.row_of_offset(head);
+            let (line, col) = {
+                let p = self.editor.buffer().offset_to_position(head);
+                (p.line, p.col)
+            };
+            let buf = self.editor.buffer();
+            let cells = seg.indent + buf.visual_column(line, col, tab).saturating_sub(seg.start_vis);
+            let (new_head, goal) = match motion {
+                Motion::Up(n) | Motion::Down(n) => {
+                    let goal = s.goal_col.unwrap_or(cells);
+                    let up = matches!(motion, Motion::Up(_));
+                    let to = if up { row.checked_sub(n) } else { (row + n < total).then_some(row + n) };
+                    let off = match to {
+                        None if up => 0,
+                        None => buf.len_chars(),
+                        Some(r) => {
+                            let (l2, si) = self.row_line_seg(r);
+                            let segs = self.line_segs(l2);
+                            let sg = segs[si.min(segs.len() - 1)];
+                            let vis = sg.start_vis + goal.saturating_sub(sg.indent);
+                            let hi = if si + 1 >= segs.len() { sg.end_col } else { sg.end_col.saturating_sub(1).max(sg.start_col) };
+                            buf.line_start(l2) + buf.col_for_visual(l2, vis, tab).clamp(sg.start_col, hi)
+                        }
+                    };
+                    (off, Some(goal))
+                }
+                Motion::LineStartSmart if seg.start_col > 0 => (buf.line_start(line) + seg.start_col, None),
+                Motion::LineEnd => {
+                    let segs = self.line_segs(line);
+                    let last = segs.last().is_some_and(|l| l.end_col == seg.end_col);
+                    let col = if last { seg.end_col } else { seg.end_col.saturating_sub(1).max(seg.start_col) };
+                    (buf.line_start(line) + col, None)
+                }
+                _ => (editor_core::motion::move_selection(buf, s, motion, select, tab).head, None),
+            };
+            let mut ns = if select { s.with_head(new_head) } else { Selection::caret(new_head) };
+            ns.goal_col = goal;
+            out.push(ns);
+        }
+        let primary = self.editor.selections().primary_index();
+        self.editor.set_selections(SelectionSet::new(out, primary));
+        true
+    }
+
     fn caret_line(&self) -> usize {
         self.editor.buffer().offset_to_position(self.editor.selections().primary().head).line
     }
@@ -825,6 +999,7 @@ impl EditorView {
     fn zoom(&mut self, d: f32) {
         self.options.font_pt = (self.options.font_pt + d).clamp(8.0, 40.0);
         self.glyphs.set_font_size((self.options.font_pt * self.scale).round());
+        self.sync_layout();
         self.clamp_scroll();
         self.reveal_caret();
     }
@@ -1167,8 +1342,9 @@ impl EditorView {
         if self.folds.reveal(line) {
             self.sync_fold_anchors();
         }
+        self.sync_layout();
         let g = self.geometry();
-        let row = self.folds.line_to_row(line) as f32;
+        let row = self.line_row(line) as f32;
         let (top, bottom) = (row * g.line_h, (row + 1.0) * g.line_h);
         if top < self.scroll_y || bottom > self.scroll_y + g.text.h {
             self.scroll_y = (top - g.text.h / 2.0 + g.line_h / 2.0).max(0.0);
@@ -1217,7 +1393,7 @@ impl EditorView {
             }
             Drag::Gutter { anchor_line } => {
                 let buf = self.editor.buffer();
-                let line = self.folds.row_to_line(self.row_at_y(y)).min(buf.len_lines() - 1);
+                let line = self.row_line_seg(self.row_at_y(y)).0.min(buf.len_lines() - 1);
                 let (a, b) = (anchor_line.min(line), anchor_line.max(line));
                 let start = buf.line_start(a);
                 let end = buf.line_end_with_break(b);
@@ -1368,7 +1544,7 @@ impl EditorView {
         if x < g.text.x {
             self.focus = Focus::Editor;
             let buf = self.editor.buffer();
-            let line = self.folds.row_to_line(self.row_at_y(y)).min(buf.len_lines() - 1);
+            let line = self.row_line_seg(self.row_at_y(y)).0.min(buf.len_lines() - 1);
             if self.options.folding && x >= g.fold_x && self.folds.region_starting_at(line).is_some() {
                 self.folds.toggle(line);
                 self.sync_fold_anchors();
