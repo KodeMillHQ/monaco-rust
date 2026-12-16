@@ -12,6 +12,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "editor-diff"
+version = "0.1.0"
+
+[[package]]
+name = "editor-lsp"
+version = "0.1.0"
+
+[[package]]
+name = "editor-syntax"
+version = "0.1.0"
+dependencies = [
+ "editor-core",
+]
+
+[[package]]
 name = "ropey"
 version = "1.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,6 +1,6 @@
 //! A document: text, selections and linear undo/redo history together.
 
-use crate::buffer::Buffer;
+use crate::buffer::{Buffer, ByteEdit};
 use crate::edit::{Edit, EditError};
 use crate::selection::SelectionSet;
 
@@ -33,8 +33,20 @@ struct Entry {
     closed: bool,
 }
 
+/// A change made to the text, for listeners (parser, language server).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeRecord {
+    /// Buffer version after the change.
+    pub version: u64,
+    /// Edits in the coordinates of the text before the change.
+    pub edits: Vec<Edit>,
+    /// The same change in bytes, in application order.
+    pub byte_edits: Vec<ByteEdit>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Document {
+    changes: Vec<ChangeRecord>,
     buffer: Buffer,
     selections: SelectionSet,
     undo: Vec<Entry>,
@@ -46,11 +58,34 @@ impl Document {
     pub fn new(text: &str) -> Self {
         let buffer = Buffer::new(text);
         let saved_version = Some(buffer.version());
-        Self { buffer, selections: SelectionSet::default(), undo: Vec::new(), redo: Vec::new(), saved_version }
+        Self {
+            changes: Vec::new(),
+            buffer,
+            selections: SelectionSet::default(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            saved_version,
+        }
     }
 
     pub fn buffer(&self) -> &Buffer {
         &self.buffer
+    }
+
+    /// Changes made since the last call, oldest first. Listeners call this
+    /// after each batch of edits to stay in sync with the text.
+    pub fn take_changes(&mut self) -> Vec<ChangeRecord> {
+        std::mem::take(&mut self.changes)
+    }
+
+    fn record(&mut self, applied: &crate::buffer::Applied) {
+        if !applied.edits.is_empty() {
+            self.changes.push(ChangeRecord {
+                version: self.buffer.version(),
+                edits: applied.edits.clone(),
+                byte_edits: applied.byte_edits.clone(),
+            });
+        }
     }
 
     pub fn selections(&self) -> &SelectionSet {
@@ -96,6 +131,7 @@ impl Document {
         kind: EditKind,
     ) -> Result<(), EditError> {
         let applied = self.buffer.apply(edits)?;
+        self.record(&applied);
         if applied.edits.is_empty() {
             if let Some(s) = selections_after {
                 self.set_selections(s);
@@ -158,6 +194,7 @@ impl Document {
         for step in entry.steps.into_iter().rev() {
             // Steps came from this buffer's own history, so they always fit.
             let applied = self.buffer.apply(step).expect("undo history out of sync with the text");
+            self.record(&applied);
             inverse_steps.push(applied.inverse);
         }
         self.selections = entry.sel_before.clamped(self.buffer.len_chars());
@@ -300,6 +337,18 @@ mod tests {
         assert!(!d.is_dirty());
         d.undo();
         assert!(d.is_dirty());
+    }
+
+    #[test]
+    fn changes_are_recorded_once_including_undo() {
+        let mut d = Document::new("ab");
+        d.apply(vec![Edit::insert(1, "x")], None, EditKind::Other).unwrap();
+        d.undo();
+        let ch = d.take_changes();
+        assert_eq!(ch.len(), 2);
+        assert_eq!(ch[0].edits, vec![Edit::insert(1, "x")]);
+        assert_eq!(ch[1].edits, vec![Edit::delete(1, 2)]);
+        assert!(d.take_changes().is_empty());
     }
 
     #[test]

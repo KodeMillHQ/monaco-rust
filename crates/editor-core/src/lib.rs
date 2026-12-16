@@ -8,7 +8,7 @@ pub mod document;
 pub mod edit;
 pub mod selection;
 
-pub use buffer::{Applied, Buffer, Eol, Position};
-pub use document::{Document, EditKind};
+pub use buffer::{Applied, Buffer, ByteEdit, Eol, Point, Position};
+pub use document::{ChangeRecord, Document, EditKind};
 pub use edit::{Assoc, Edit, EditError, map_offset, normalize};
 pub use selection::{Selection, SelectionSet};

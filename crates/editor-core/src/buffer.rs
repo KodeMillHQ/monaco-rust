@@ -64,6 +64,28 @@ impl Eol {
     }
 }
 
+/// A row and a byte column, the coordinates tree-sitter uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Point {
+    pub row: usize,
+    pub col: usize,
+}
+
+/// One edit in byte terms, ready to hand to an incremental parser.
+///
+/// A list of these is in *application order*: each entry is valid for the text
+/// as it is after the entries before it, so they can be fed to a parser one
+/// after another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ByteEdit {
+    pub start_byte: usize,
+    pub old_end_byte: usize,
+    pub new_end_byte: usize,
+    pub start_point: Point,
+    pub old_end_point: Point,
+    pub new_end_point: Point,
+}
+
 /// Result of applying a set of edits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Applied {
@@ -71,6 +93,8 @@ pub struct Applied {
     pub edits: Vec<Edit>,
     /// Edits that undo this change (coordinates of the new text).
     pub inverse: Vec<Edit>,
+    /// The same change in byte terms, in application order.
+    pub byte_edits: Vec<ByteEdit>,
 }
 
 /// Text plus a version counter that grows with every change.
@@ -234,6 +258,53 @@ impl Buffer {
         (offset + 1).min(len)
     }
 
+    // ---- bytes (for parsers) ----------------------------------------------
+
+    pub fn len_bytes(&self) -> usize {
+        self.rope.len_bytes()
+    }
+
+    pub fn char_to_byte(&self, offset: usize) -> usize {
+        self.rope.char_to_byte(offset.min(self.len_chars()))
+    }
+
+    pub fn byte_to_char(&self, byte: usize) -> usize {
+        self.rope.byte_to_char(byte.min(self.len_bytes()))
+    }
+
+    /// Row and byte column of a byte offset.
+    pub fn byte_to_point(&self, byte: usize) -> Point {
+        let byte = byte.min(self.len_bytes());
+        let row = self.rope.byte_to_line(byte);
+        Point { row, col: byte - self.rope.line_to_byte(row) }
+    }
+
+    /// The chunk of text containing `byte`, and the byte offset it starts at.
+    /// Past the end it returns an empty chunk. Meant for parser read callbacks.
+    pub fn chunk_at_byte(&self, byte: usize) -> (&str, usize) {
+        if byte >= self.len_bytes() {
+            return ("", self.len_bytes());
+        }
+        let (chunk, start, _, _) = self.rope.chunk_at_byte(byte);
+        (chunk, start)
+    }
+
+    fn byte_edit_for(&self, e: &Edit) -> ByteEdit {
+        let start_byte = self.char_to_byte(e.start);
+        let old_end_byte = self.char_to_byte(e.end);
+        let start_point = self.byte_to_point(start_byte);
+        let old_end_point = self.byte_to_point(old_end_byte);
+        let new_end_byte = start_byte + e.text.len();
+        let breaks = count_breaks(&e.text);
+        let new_end_point = if breaks == 0 {
+            Point { row: start_point.row, col: start_point.col + e.text.len() }
+        } else {
+            let tail = e.text.rsplit(['\n', '\r']).next().unwrap_or("");
+            Point { row: start_point.row + breaks, col: tail.len() }
+        };
+        ByteEdit { start_byte, old_end_byte, new_end_byte, start_point, old_end_point, new_end_point }
+    }
+
     // ---- changing ----------------------------------------------------------
 
     /// Apply edits (old coordinates, any order, non-overlapping). Either all of
@@ -241,7 +312,7 @@ impl Buffer {
     pub fn apply(&mut self, edits: Vec<Edit>) -> Result<Applied, EditError> {
         let edits = normalize(edits, self.len_chars())?;
         if edits.is_empty() {
-            return Ok(Applied { edits, inverse: Vec::new() });
+            return Ok(Applied { edits, inverse: Vec::new(), byte_edits: Vec::new() });
         }
 
         // Inverse edits are described in the new text's coordinates.
@@ -258,7 +329,9 @@ impl Buffer {
         }
 
         // Back to front, so earlier offsets stay valid while we edit.
+        let mut byte_edits = Vec::with_capacity(edits.len());
         for e in edits.iter().rev() {
+            byte_edits.push(self.byte_edit_for(e));
             if e.end > e.start {
                 self.rope.remove(e.start..e.end);
             }
@@ -267,13 +340,55 @@ impl Buffer {
             }
         }
         self.version += 1;
-        Ok(Applied { edits, inverse })
+        Ok(Applied { edits, inverse, byte_edits })
     }
+}
+
+/// Number of line breaks in `text` (CRLF counts once).
+fn count_breaks(text: &str) -> usize {
+    let mut n = 0;
+    let mut prev = '\0';
+    for c in text.chars() {
+        if c == '\n' && prev != '\r' || c == '\r' {
+            n += 1;
+        }
+        prev = c;
+    }
+    n
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_edits_are_in_application_order_and_sequentially_valid() {
+        let mut b = Buffer::new("aé\nxyz");
+        let ap = b.apply(vec![Edit::replace(1, 2, "12\n3"), Edit::insert(5, "Q")]).unwrap();
+        // Applied back to front: the insert at char 5 (byte 6) first.
+        assert_eq!(ap.byte_edits[0].start_byte, 5 + 1);
+        assert_eq!(ap.byte_edits[0].start_point, Point { row: 1, col: 2 });
+        // Then the replace of "é" (2 bytes) by "12\n3".
+        let e = ap.byte_edits[1];
+        assert_eq!((e.start_byte, e.old_end_byte, e.new_end_byte), (1, 3, 5));
+        assert_eq!(e.new_end_point, Point { row: 1, col: 1 });
+        assert_eq!(b.to_string_lossless(), "a12\n3\nxyQz");
+    }
+
+    #[test]
+    fn chunks_cover_the_text() {
+        let b = Buffer::new(&"héllo\n".repeat(2000));
+        let mut at = 0;
+        let mut out = String::new();
+        while at < b.len_bytes() {
+            let (chunk, start) = b.chunk_at_byte(at);
+            out.push_str(&chunk[at - start..]);
+            at = start + chunk.len();
+        }
+        assert_eq!(out, b.to_string_lossless());
+        assert_eq!(b.chunk_at_byte(b.len_bytes()).0, "");
+        assert_eq!(b.byte_to_char(b.char_to_byte(7)), 7);
+    }
 
     #[test]
     fn lines_and_positions() {
