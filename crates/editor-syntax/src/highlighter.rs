@@ -48,6 +48,23 @@ fn input_edit(e: &ByteEdit) -> InputEdit {
     }
 }
 
+/// Per-grammar corrections for what the stock queries capture.
+fn refine(lang: Lang, kind: TokenKind, node: Node<'_>) -> Option<TokenKind> {
+    match (lang, kind) {
+        // Rust captures numeric literals as `@constant.builtin`.
+        (_, TokenKind::Constant) => {
+            let k = node.kind();
+            let numeric = k.contains("integer") || k.contains("float") || k.contains("number");
+            Some(if numeric { TokenKind::Number } else { kind })
+        }
+        // `@type` is only used for keys, and `(pair ...) @property` captures the
+        // whole `key = value` pair, which is not worth painting.
+        (Lang::Toml, TokenKind::Type) => Some(TokenKind::Property),
+        (Lang::Toml, TokenKind::Property) if node.kind() == "pair" => None,
+        _ => Some(kind),
+    }
+}
+
 /// Feeds node text to query predicates (`#eq?`, `#match?`) straight from the
 /// buffer's chunks.
 struct BufferText<'a>(&'a Buffer);
@@ -262,7 +279,9 @@ impl Highlighter {
             return Vec::new();
         }
         let mut out = vec![Vec::new(); last - first_line];
-        let (Some(tree), Some(lq)) = (self.tree.as_ref(), self.query) else { return out };
+        let (Some(tree), Some(lq), Some(lang)) = (self.tree.as_ref(), self.query, self.lang) else {
+            return out;
+        };
 
         let win_start = buffer.char_to_byte(buffer.line_start(first_line));
         let win_end = buffer.char_to_byte(buffer.line_end_with_break(last - 1));
@@ -278,6 +297,7 @@ impl Highlighter {
         while let Some((m, idx)) = caps.next() {
             let cap = m.captures()[*idx];
             let Some(kind) = lq.kinds.get(cap.index as usize).copied().flatten() else { continue };
+            let Some(kind) = refine(lang, kind, cap.node) else { continue };
             let s = cap.node.start_byte().max(win_start);
             let e = cap.node.end_byte().min(win_end);
             if s < e {
@@ -285,7 +305,13 @@ impl Highlighter {
             }
         }
         // Paint big before small, earlier before later patterns.
-        found.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.3.cmp(&b.3)));
+        // The Go query lists its generic `(identifier) @variable` last and relies
+        // on earlier patterns winning; the others list generic patterns first.
+        let later_wins = lang != Lang::Go;
+        found.sort_by(|a, b| {
+            let by_size = (b.1 - b.0).cmp(&(a.1 - a.0));
+            by_size.then(if later_wins { a.3.cmp(&b.3) } else { b.3.cmp(&a.3) })
+        });
         let mut paint = vec![TokenKind::Default as u8; win_end - win_start];
         for (s, e, kind, _) in found {
             paint[s - win_start..e - win_start].fill(kind as u8);
