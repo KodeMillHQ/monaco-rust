@@ -546,6 +546,26 @@ impl EditorView {
             }
         }
 
+        // snippet tab stops
+        if let Some(s) = &self.snippet {
+            for (si, stop) in s.stops.iter().enumerate() {
+                let color = if si == s.active { th.snippet_stop_active } else { th.snippet_stop };
+                for &(a, b) in &stop.ranges {
+                    let (la, lb) = (buf.offset_to_position(a).line, buf.offset_to_position(b).line);
+                    for line in la..=lb {
+                        let ls = buf.line_start(line);
+                        let (ma, mb) = (if line == la { a - ls } else { 0 }, if line == lb { b - ls } else { buf.line_len(line) });
+                        for r in vis.iter().filter(|r| r.line == line) {
+                            let Some((ca, cb)) = Self::clip(r, ma, mb) else { continue };
+                            let (xa, xb) = (self.row_x(g, r, ca), self.row_x(g, r, cb));
+                            let w = if cb > ca { xb - xa } else { (2.0 * self.scale).round().max(1.0) };
+                            cv.rect(Rect::new(xa, r.y, w, g.line_h), color);
+                        }
+                    }
+                }
+            }
+        }
+
         // drop marker of a text drag
         if let Some(at) = self.drop_target() {
             let pos = buf.offset_to_position(at);

@@ -6,6 +6,7 @@ use crate::glyphs::GlyphCache;
 use crate::input::{Action, InputEvent, Key, Mods, MouseButton, action_table, describe_keys, lookup};
 use crate::theme::Theme;
 use crate::widgets::*;
+use crate::snippet::{self, Snippet, Stop};
 use crate::wrap::{Seg, WrapMap};
 use crate::frame::Rect;
 use editor_core::{Assoc, Command, Edit, EditKind, Editor, FindOptions, Motion, Selection, SelectionSet, map_offset, parse_goto, word_at};
@@ -56,6 +57,8 @@ pub struct ViewOptions {
     pub sticky_scroll: bool,
     /// A path/symbol bar above the text.
     pub breadcrumbs: bool,
+    /// Install a small snippet set per language (see `snippet::builtin`).
+    pub builtin_snippets: bool,
     pub word_highlight: bool,
     pub status_bar: bool,
     pub read_only: bool,
@@ -76,6 +79,7 @@ impl Default for ViewOptions {
             bracket_colors: true,
             sticky_scroll: true,
             breadcrumbs: false,
+            builtin_snippets: true,
             word_highlight: true,
             status_bar: true,
             read_only: false,
@@ -100,6 +104,13 @@ pub struct LanguageFeatures {
     pub symbols: bool,
     pub completion_triggers: Vec<char>,
     pub signature_triggers: Vec<char>,
+}
+
+/// A snippet being filled in: its tab stops (document offsets) and the one being edited.
+#[derive(Clone, Debug)]
+pub(crate) struct SnippetSession {
+    pub stops: Vec<Stop>,
+    pub active: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +187,10 @@ pub struct EditorView {
     pub picker: Option<Picker>,
     /// The open right-click menu.
     pub menu: Option<ContextMenu>,
+    /// Snippets that complete by prefix.
+    pub(crate) snippets: Vec<Snippet>,
+    pub(crate) snippet: Option<SnippetSession>,
+    snippet_busy: bool,
     pub completion: Option<CompletionPopup>,
     pub hover: Option<HoverBox>,
     pub(crate) hover_pending: Option<(usize, Instant)>,
@@ -233,6 +248,9 @@ impl EditorView {
             find_memory: None,
             picker: None,
             menu: None,
+            snippets: Vec::new(),
+            snippet: None,
+            snippet_busy: false,
             completion: None,
             hover: None,
             hover_pending: None,
@@ -265,6 +283,9 @@ impl EditorView {
         self.highlighter.reparse_full(self.editor.buffer());
         self.bracket_cache = None;
         self.derived_version = None;
+        if self.options.builtin_snippets {
+            self.snippets = lang.map(snippet::builtin).unwrap_or_default();
+        }
         let mut cfg = self.editor.config.language.clone();
         match lang {
             Some(l) => {
@@ -737,6 +758,15 @@ impl EditorView {
                 for a in &mut self.fold_anchors {
                     *a = map_offset(&c.edits, *a, Assoc::Before);
                 }
+                if let Some(s) = self.snippet.as_mut() {
+                    let active = s.active;
+                    for (i, stop) in s.stops.iter_mut().enumerate() {
+                        for r in &mut stop.ranges {
+                            r.0 = map_offset(&c.edits, r.0, if i == active { Assoc::Before } else { Assoc::After });
+                            r.1 = map_offset(&c.edits, r.1, Assoc::After).max(r.0);
+                        }
+                    }
+                }
                 if let Some(sc) = self.find.as_mut().and_then(|f| f.session.scope.as_mut()) {
                     sc.start = map_offset(&c.edits, sc.start, Assoc::After);
                     sc.end = map_offset(&c.edits, sc.end, Assoc::Before).max(sc.start);
@@ -747,6 +777,7 @@ impl EditorView {
             self.derived_version = None;
             self.events.push(ViewEvent::TextChanged);
         }
+        self.snippet_sync();
         self.refresh_derived();
         self.sync_completion();
         self.blink_epoch = self.now;
@@ -838,10 +869,23 @@ impl EditorView {
         }
     }
 
-    pub fn set_completions(&mut self, items: Vec<CompletionEntry>) {
+    pub fn set_completions(&mut self, mut items: Vec<CompletionEntry>) {
         let buf = self.editor.buffer();
         let caret = self.editor.selections().primary().head;
         let anchor = caret - buf.chars_backward(caret).take_while(|&c| editor_core::motion::is_word_char(c)).count();
+        let typed = buf.slice_to_string(anchor..caret);
+        if !typed.is_empty() {
+            items.extend(self.snippets.iter().filter(|s| s.prefix.starts_with(&typed)).map(|s| CompletionEntry {
+                label: s.prefix.clone(),
+                detail: s.description.clone(),
+                kind: 's',
+                insert_text: s.body.clone(),
+                filter_text: s.prefix.clone(),
+                sort_text: format!("~{}", s.prefix),
+                replace: None,
+                snippet: true,
+            }));
+        }
         if items.is_empty() {
             self.completion = None;
             return;
@@ -878,6 +922,7 @@ impl EditorView {
     pub fn handle(&mut self, ev: InputEvent) -> bool {
         self.sync_layout();
         self.dispatch(ev);
+        self.snippet_validate();
         self.sync_layout();
         true
     }
@@ -932,6 +977,12 @@ impl EditorView {
         }
         if self.features.signature && self.features.signature_triggers.contains(&c) {
             self.events.push(ViewEvent::RequestSignatureHelp { offset: caret });
+        }
+        if self.completion.is_none() && !self.features.completion && !self.snippets.is_empty() && !self.editor.selections().is_multi() && editor_core::motion::is_word_char(c) {
+            let n = self.editor.buffer().chars_backward(caret).take_while(|&c| editor_core::motion::is_word_char(c)).count();
+            if n >= 2 {
+                self.set_completions(Vec::new());
+            }
         }
         if self.completion.is_none() && self.features.completion && !self.editor.selections().is_multi() {
             if self.features.completion_triggers.contains(&c) {
@@ -988,6 +1039,20 @@ impl EditorView {
                 _ => {}
             }
         }
+        if self.snippet.is_some() {
+            match (key, mods) {
+                (Key::Tab, Mods::NONE) => return self.snippet_step(1),
+                (Key::Tab, Mods::SHIFT) => return self.snippet_step(-1),
+                (Key::Escape, Mods::NONE) => {
+                    self.snippet = None;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if key == Key::Tab && mods == Mods::NONE && self.try_expand_snippet_prefix() {
+            return;
+        }
         if self.peek.is_some() {
             match (key, mods) {
                 (Key::Escape, Mods::NONE) => {
@@ -1012,6 +1077,181 @@ impl EditorView {
         if let Some(a) = lookup(&table, key, mods) {
             self.run_action(a);
         }
+    }
+
+    // ---- snippets -------------------------------------------------------------------------
+
+    /// Replace the snippets that complete by prefix.
+    pub fn set_snippets(&mut self, snippets: Vec<Snippet>) {
+        self.snippets = snippets;
+    }
+
+    #[doc(hidden)]
+    pub fn snippets_for_tests(&self) -> &[Snippet] {
+        &self.snippets
+    }
+
+    /// Whether a snippet's tab stops are being filled in.
+    pub fn snippet_active(&self) -> bool {
+        self.snippet.is_some()
+    }
+
+    /// Insert a snippet template at the caret (replacing the selection) and
+    /// start walking its tab stops with Tab / Shift+Tab.
+    pub fn insert_snippet(&mut self, template: &str) {
+        let sel = *self.editor.selections().primary();
+        if self.editor.selections().is_multi() {
+            // several cursors: plain text, no tab stops
+            let text = snippet::expand(template, "", &snippet::Vars::default()).text;
+            if !self.options.read_only {
+                self.editor.execute(Command::Type(text));
+                self.after_edit_command();
+            }
+            return;
+        }
+        self.insert_snippet_at(sel.start(), sel.end(), template);
+    }
+
+    /// Replace `start..end` with a snippet and enter its first tab stop.
+    pub fn insert_snippet_at(&mut self, start: usize, end: usize, template: &str) {
+        if self.options.read_only {
+            return;
+        }
+        let buf = self.editor.buffer();
+        let end = end.min(buf.len_chars());
+        let start = start.min(end);
+        let pos = buf.offset_to_position(start);
+        let line = buf.line_text(pos.line);
+        let indent: String = line.chars().take(pos.col).take_while(|c| *c == ' ' || *c == '\t').collect();
+        let sel = *self.editor.selections().primary();
+        let vars = snippet::Vars {
+            file_name: self.file_name.clone(),
+            selected: if sel.is_empty() { String::new() } else { buf.slice_to_string(sel.start()..sel.end()) },
+            line: line.clone(),
+            line_number: pos.line + 1,
+        };
+        let template = template.replace('\t', &self.editor.config.indent_unit());
+        let exp = snippet::expand(&template, &indent, &vars);
+        let len = exp.text.chars().count();
+        self.snippet = None;
+        let sel_after = SelectionSet::single(Selection::caret(start + len));
+        self.editor.doc.break_undo_group();
+        let _ = self.editor.doc.apply(vec![Edit::replace(start, end, exp.text)], Some(sel_after), EditKind::Other);
+        self.editor.doc.break_undo_group();
+        self.after_edit_command();
+        let stops: Vec<Stop> = exp
+            .stops
+            .into_iter()
+            .map(|s| Stop { index: s.index, ranges: s.ranges.into_iter().map(|(a, b)| (a + start, b + start)).collect() })
+            .collect();
+        // only the implicit final stop: nothing to walk through
+        if stops.len() == 1 {
+            let (a, b) = stops[0].ranges[0];
+            self.editor.set_selections(SelectionSet::single(Selection::new(a, b)));
+            return;
+        }
+        self.snippet = Some(SnippetSession { stops, active: 0 });
+        self.snippet_select();
+    }
+
+    /// Expand the snippet whose prefix is the word before the caret.
+    fn try_expand_snippet_prefix(&mut self) -> bool {
+        if self.snippets.is_empty() || self.options.read_only || self.editor.selections().is_multi() {
+            return false;
+        }
+        let sel = *self.editor.selections().primary();
+        if !sel.is_empty() {
+            return false;
+        }
+        let buf = self.editor.buffer();
+        let n = buf.chars_backward(sel.head).take_while(|&c| editor_core::motion::is_word_char(c)).count();
+        if n == 0 {
+            return false;
+        }
+        let word = buf.slice_to_string(sel.head - n..sel.head);
+        let Some(body) = self.snippets.iter().find(|s| s.prefix == word).map(|s| s.body.clone()) else { return false };
+        self.completion = None;
+        self.insert_snippet_at(sel.head - n, sel.head, &body);
+        true
+    }
+
+    /// Move to the next (`1`) or previous (`-1`) tab stop.
+    fn snippet_step(&mut self, dir: isize) {
+        let Some(s) = self.snippet.as_mut() else { return };
+        let next = s.active as isize + dir;
+        if next < 0 {
+            self.snippet_select();
+            return;
+        }
+        if next as usize >= s.stops.len() {
+            self.snippet = None;
+            return;
+        }
+        s.active = next as usize;
+        self.snippet_select();
+    }
+
+    /// Select the active stop. The final stop ends the session.
+    fn snippet_select(&mut self) {
+        let Some(s) = self.snippet.as_ref() else { return };
+        let (a, b) = s.stops[s.active].ranges[0];
+        let last = s.active + 1 == s.stops.len();
+        self.editor.set_selections(SelectionSet::single(Selection::new(a, b)));
+        if last {
+            self.snippet = None;
+        }
+        self.completion = None;
+        self.reveal_caret();
+        self.blink_epoch = self.now;
+    }
+
+    /// End the session when the caret has left the stop being edited.
+    fn snippet_validate(&mut self) {
+        let Some(s) = self.snippet.as_ref() else { return };
+        let sels = self.editor.selections();
+        let ok = !sels.is_multi() && {
+            let p = sels.primary();
+            s.stops[s.active].ranges.iter().any(|&(a, b)| a <= p.start() && p.end() <= b)
+        };
+        if !ok {
+            self.snippet = None;
+        }
+    }
+
+    /// Make every mirror of the stop being edited show what was typed in it.
+    fn snippet_sync(&mut self) {
+        if self.snippet_busy {
+            return;
+        }
+        let Some(s) = self.snippet.as_ref() else { return };
+        let ranges = &s.stops[s.active].ranges;
+        if ranges.len() < 2 {
+            return;
+        }
+        let caret = self.editor.selections().primary().head;
+        let primary = ranges.iter().position(|&(a, b)| a <= caret && caret <= b).unwrap_or(0);
+        let buf = self.editor.buffer();
+        let len = buf.len_chars();
+        if ranges.iter().any(|&(_, b)| b > len) {
+            return;
+        }
+        let (pa, pb) = ranges[primary];
+        let text = buf.slice_to_string(pa..pb);
+        let mut edits: Vec<Edit> = ranges
+            .iter()
+            .enumerate()
+            .filter(|&(i, &(a, b))| i != primary && buf.slice_to_string(a..b) != text)
+            .map(|(_, &(a, b))| Edit::replace(a, b, text.clone()))
+            .collect();
+        if edits.is_empty() {
+            return;
+        }
+        edits.sort_by_key(|e| e.start);
+        let keep = self.editor.selections().mapped_through(&edits);
+        self.snippet_busy = true;
+        let _ = self.editor.doc.apply_joined(edits, Some(keep));
+        self.after_change();
+        self.snippet_busy = false;
     }
 
     // ---- context menu -----------------------------------------------------------------------
@@ -1090,6 +1330,10 @@ impl EditorView {
         let caret = self.editor.selections().primary().head;
         let (start, end) = item.replace.unwrap_or((p.anchor, caret));
         let end = end.max(caret.min(end.max(start)));
+        if item.snippet {
+            self.insert_snippet_at(start, end, &item.insert_text);
+            return;
+        }
         let n = item.insert_text.chars().count();
         let sel = SelectionSet::single(Selection::caret(start + n));
         let _ = self.editor.doc.apply(vec![Edit::replace(start, end, item.insert_text)], Some(sel), EditKind::Other);

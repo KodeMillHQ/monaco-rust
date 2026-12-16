@@ -458,3 +458,149 @@ fn read_only_views_do_not_start_a_drag_and_pressing_off_the_selection_still_sele
     assert_eq!(v.editor.text(), "one two three\n");
     assert!(s.start() >= 8 && s.end() <= 11 && !s.is_empty(), "{s:?}");
 }
+
+// ---- snippets ---------------------------------------------------------------------------------
+
+fn plain(text: &str) -> EditorView {
+    let mut v = view(text);
+    v.set_snippets(Vec::new());
+    v
+}
+
+fn sel_text(v: &EditorView) -> String {
+    let s = v.editor.selections().primary();
+    v.editor.buffer().slice_to_string(s.start()..s.end())
+}
+
+#[test]
+fn a_snippet_inserts_and_walks_its_tab_stops() {
+    let mut v = plain("");
+    v.insert_snippet("fn ${1:name}(${2:args}) {\n\t$0\n}");
+    assert_eq!(v.editor.text(), "fn name(args) {\n    \n}");
+    assert!(v.snippet_active());
+    assert_eq!(sel_text(&v), "name", "first stop is selected");
+    text(&mut v, "run");
+    assert_eq!(v.editor.text(), "fn run(args) {\n    \n}");
+    key(&mut v, Key::Tab, Mods::NONE);
+    assert_eq!(sel_text(&v), "args");
+    key(&mut v, Key::Tab, Mods::SHIFT);
+    assert_eq!(sel_text(&v), "run", "Shift+Tab goes back");
+    key(&mut v, Key::Tab, Mods::NONE);
+    key(&mut v, Key::Tab, Mods::NONE);
+    // the last stop ends the session with the caret on the body line
+    assert!(!v.snippet_active());
+    let head = v.editor.selections().primary().head;
+    assert_eq!(v.editor.buffer().offset_to_position(head).line, 1);
+    text(&mut v, "todo()");
+    assert_eq!(v.editor.text(), "fn run(args) {\n    todo()\n}");
+}
+
+#[test]
+fn mirrors_follow_what_is_typed_and_undo_as_one_step() {
+    let mut v = plain("");
+    v.insert_snippet("for (let ${1:i} = 0; $1 < n; $1++) {}");
+    assert_eq!(v.editor.text(), "for (let i = 0; i < n; i++) {}");
+    text(&mut v, "k");
+    assert_eq!(v.editor.text(), "for (let k = 0; k < n; k++) {}");
+    text(&mut v, "j");
+    assert_eq!(v.editor.text(), "for (let kj = 0; kj < n; kj++) {}");
+    key(&mut v, Key::Backspace, Mods::NONE);
+    key(&mut v, Key::Backspace, Mods::NONE);
+    assert_eq!(v.editor.text(), "for (let  = 0;  < n; ++) {}");
+    text(&mut v, "q");
+    assert_eq!(v.editor.text(), "for (let q = 0; q < n; q++) {}");
+    key(&mut v, Key::Char('z'), Mods::CTRL);
+    assert_eq!(v.editor.text(), "for (let  = 0;  < n; ++) {}", "one undo takes the typed text and its mirrors back together");
+}
+
+#[test]
+fn leaving_the_placeholder_or_pressing_escape_ends_the_session_and_tab_indents_again() {
+    let mut v = plain("");
+    v.insert_snippet("a ${1:x} b ${2:y}");
+    key(&mut v, Key::Escape, Mods::NONE);
+    assert!(!v.snippet_active());
+    key(&mut v, Key::Tab, Mods::NONE);
+    assert!(v.editor.text().contains("    "), "Tab inserts indentation: {:?}", v.editor.text());
+
+    let mut v = plain("");
+    v.insert_snippet("a ${1:x} b ${2:y}");
+    key(&mut v, Key::End, Mods::NONE);
+    assert!(!v.snippet_active(), "moving the caret out of the stop ends the session");
+}
+
+#[test]
+fn snippets_pick_up_the_indent_of_their_line() {
+    let mut v = plain("        ");
+    key(&mut v, Key::End, Mods::NONE);
+    v.insert_snippet("if ($1) {\n\t$0\n}");
+    assert_eq!(v.editor.text(), "        if () {\n            \n        }");
+}
+
+#[test]
+fn snippet_variables_use_the_file_and_selection() {
+    let mut v = plain("hello");
+    v.file_name = "main.rs".into();
+    select(&mut v, 0, 5);
+    v.insert_snippet("// ${TM_FILENAME}: ${TM_SELECTED_TEXT}");
+    assert_eq!(v.editor.text(), "// main.rs: hello");
+}
+
+#[test]
+fn a_typed_prefix_expands_with_tab() {
+    let mut v = view("");
+    assert!(!v.snippets_for_tests().is_empty(), "Rust gets a built-in set");
+    v.options.builtin_snippets = true;
+    for c in "test".chars() {
+        text(&mut v, &c.to_string());
+    }
+    // the popup lists the snippet; dismiss it to use the plain Tab trigger
+    key(&mut v, Key::Escape, Mods::NONE);
+    key(&mut v, Key::Tab, Mods::NONE);
+    assert_eq!(v.editor.text(), "#[test]\nfn name() {\n    \n}");
+    assert_eq!(sel_text(&v), "name");
+}
+
+#[test]
+fn the_completion_popup_offers_snippets_and_enter_expands_them() {
+    let mut v = view("");
+    text(&mut v, "m");
+    assert!(v.completion.is_none(), "a single letter stays quiet");
+    text(&mut v, "a");
+    let p = v.completion.as_ref().expect("snippet popup");
+    assert!(p.all.iter().any(|e| e.label == "main" && e.snippet));
+    shot(&mut v, "extras_snippet_popup");
+    key(&mut v, Key::Enter, Mods::NONE);
+    assert_eq!(v.editor.text(), "fn main() {\n    \n}");
+    let head = v.editor.selections().primary().head;
+    assert_eq!(v.editor.buffer().offset_to_position(head).line, 1, "caret lands on the body line ($0)");
+    assert!(!v.snippet_active());
+}
+
+#[test]
+fn server_snippets_in_the_popup_expand_too() {
+    use editor_view::CompletionEntry;
+    let mut v = plain("");
+    text(&mut v, "p");
+    v.set_completions(vec![CompletionEntry {
+        label: "println!".into(),
+        detail: String::new(),
+        kind: 's',
+        insert_text: "println!(\"${1:msg}\")$0".into(),
+        filter_text: String::new(),
+        sort_text: "a".into(),
+        replace: None,
+        snippet: true,
+    }]);
+    key(&mut v, Key::Enter, Mods::NONE);
+    assert_eq!(v.editor.text(), "println!(\"msg\")");
+    assert_eq!(sel_text(&v), "msg");
+    shot(&mut v, "extras_snippet_stop");
+}
+
+#[test]
+fn read_only_views_ignore_snippets() {
+    let mut v = plain("x");
+    v.options.read_only = true;
+    v.insert_snippet("abc");
+    assert_eq!(v.editor.text(), "x");
+}

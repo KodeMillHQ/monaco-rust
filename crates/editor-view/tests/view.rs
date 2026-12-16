@@ -311,8 +311,9 @@ fn diagnostic_hover_after_delay() {
 fn completion_popup_accepts_with_enter() {
     use editor_view::CompletionEntry;
     let mut v = view("pri");
+    v.set_snippets(Vec::new());
     key(&mut v, Key::End, Mods::NONE);
-    let e = |l: &str| CompletionEntry { label: l.into(), detail: "fn".into(), kind: 'f', insert_text: l.into(), filter_text: String::new(), sort_text: l.into(), replace: None };
+    let e = |l: &str| CompletionEntry { label: l.into(), detail: "fn".into(), kind: 'f', insert_text: l.into(), filter_text: String::new(), sort_text: l.into(), replace: None, snippet: false };
     v.set_completions(vec![e("println!"), e("print!"), e("format!")]);
     assert_eq!(v.completion.as_ref().unwrap().shown.len(), 2);
     shot(&mut v, "09-completion");
@@ -327,7 +328,7 @@ fn typing_closes_completion_when_leaving_the_word() {
     use editor_view::CompletionEntry;
     let mut v = view("pr");
     key(&mut v, Key::End, Mods::NONE);
-    let e = |l: &str| CompletionEntry { label: l.into(), detail: String::new(), kind: 'f', insert_text: l.into(), filter_text: String::new(), sort_text: l.into(), replace: None };
+    let e = |l: &str| CompletionEntry { label: l.into(), detail: String::new(), kind: 'f', insert_text: l.into(), filter_text: String::new(), sort_text: l.into(), replace: None, snippet: false };
     v.set_completions(vec![e("print")]);
     text(&mut v, "i");
     assert!(v.completion.is_some());

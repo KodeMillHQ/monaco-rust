@@ -442,6 +442,7 @@ fn to_entry(view: &EditorView, i: &CompletionItem) -> CompletionEntry {
         filter_text: i.filter_text.clone(),
         sort_text: i.sort_text.clone(),
         replace,
+        snippet: i.is_snippet,
     }
 }
 

@@ -164,6 +164,35 @@ impl Document {
         Ok(())
     }
 
+    /// Apply `edits` as part of the most recent undo step, so one undo takes
+    /// both back (mirrored snippet placeholders use this). With no step to
+    /// join it behaves like [`Document::apply`] with [`EditKind::Other`].
+    pub fn apply_joined(&mut self, edits: Vec<Edit>, selections_after: Option<SelectionSet>) -> Result<(), EditError> {
+        if self.undo.is_empty() {
+            return self.apply(edits, selections_after, EditKind::Other);
+        }
+        let applied = self.buffer.apply(edits)?;
+        self.record(&applied);
+        if applied.edits.is_empty() {
+            if let Some(s) = selections_after {
+                self.set_selections(s);
+            }
+            return Ok(());
+        }
+        let sel_after = match selections_after {
+            Some(s) => s,
+            None => self.selections.mapped_through(&applied.edits),
+        }
+        .clamped(self.buffer.len_chars());
+        self.redo.clear();
+        if let Some(top) = self.undo.last_mut() {
+            top.steps.push(applied.inverse);
+            top.sel_after = sel_after.clone();
+        }
+        self.selections = sel_after;
+        Ok(())
+    }
+
     /// Undo the last step. Returns false when there is nothing to undo.
     pub fn undo(&mut self) -> bool {
         match self.undo.pop() {
@@ -220,6 +249,23 @@ mod tests {
     fn type_char(doc: &mut Document, c: char) {
         let at = doc.selections().primary().head;
         doc.apply(vec![Edit::insert(at, c.to_string())], None, EditKind::Typing).unwrap();
+    }
+
+    #[test]
+    fn joined_edits_undo_together_with_the_step_they_follow() {
+        let mut d = Document::new("a  b");
+        caret_at(&mut d, 1);
+        type_char(&mut d, 'X');
+        // a mirror edit elsewhere joins the typing step
+        d.apply_joined(vec![Edit::insert(5, "X".to_string())], None).unwrap();
+        assert_eq!(d.buffer().to_string_lossless(), "aX  bX");
+        // and typing goes on merging into the same step
+        type_char(&mut d, 'Y');
+        assert!(d.undo());
+        assert_eq!(d.buffer().to_string_lossless(), "a  b");
+        assert!(!d.undo());
+        assert!(d.redo());
+        assert_eq!(d.buffer().to_string_lossless(), "aXY  bX");
     }
 
     #[test]

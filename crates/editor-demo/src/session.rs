@@ -51,6 +51,7 @@ pub struct Session {
     /// A dirty tab that Ctrl+W was pressed on once.
     close_armed: Option<usize>,
     /// Test seam: launch this server for every document.
+    #[cfg(test)]
     server_override: Option<editor_lsp::ServerTemplate>,
     pub message: String,
 }
@@ -92,6 +93,7 @@ impl Session {
             fingerprint: (false, false),
             mouse: (0.0, 0.0),
             close_armed: None,
+            #[cfg(test)]
             server_override: None,
             message: String::new(),
         };

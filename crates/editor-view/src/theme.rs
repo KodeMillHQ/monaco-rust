@@ -19,6 +19,9 @@ pub struct Theme {
     pub indent_guide: Color,
     pub indent_guide_active: Color,
     pub bracket_match_bg: Color,
+    /// Tab stops of an active snippet, and the one being edited.
+    pub snippet_stop: Color,
+    pub snippet_stop_active: Color,
     /// Colours of nested bracket pairs, outermost first (they repeat).
     pub bracket_colors: [Color; 3],
     pub bracket_unmatched: Color,
@@ -117,6 +120,8 @@ impl Theme {
             indent_guide: Color::rgba(255, 255, 255, 30),
             indent_guide_active: Color::rgba(255, 255, 255, 80),
             bracket_match_bg: Color::rgba(0, 100, 0, 90),
+            snippet_stop: Color::rgba(0xff, 0xff, 0xff, 0x14),
+            snippet_stop_active: Color::rgba(0xff, 0xff, 0xff, 0x30),
             bracket_colors: [Color::hex(0xffd700), Color::hex(0xda70d6), Color::hex(0x179fff)],
             bracket_unmatched: Color::rgba(0xff, 0x12, 0x12, 0xcc),
             bracket_match_border: c(0x888888),
@@ -186,6 +191,8 @@ impl Theme {
             indent_guide: Color::rgba(0, 0, 0, 25),
             indent_guide_active: Color::rgba(0, 0, 0, 70),
             bracket_match_bg: Color::rgba(0, 100, 0, 40),
+            snippet_stop: Color::rgba(0, 0, 0, 0x14),
+            snippet_stop_active: Color::rgba(0, 0, 0, 0x2a),
             bracket_colors: [Color::hex(0x0431fa), Color::hex(0x319331), Color::hex(0x7b3814)],
             bracket_unmatched: Color::rgba(0xff, 0x12, 0x12, 0xcc),
             bracket_match_border: c(0xb9b9b9),

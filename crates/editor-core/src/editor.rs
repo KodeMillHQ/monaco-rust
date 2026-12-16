@@ -47,7 +47,7 @@ impl Default for EditorConfig {
 }
 
 impl EditorConfig {
-    fn indent_unit(&self) -> String {
+    pub fn indent_unit(&self) -> String {
         if self.insert_spaces { " ".repeat(self.tab_size) } else { "\t".to_string() }
     }
 }

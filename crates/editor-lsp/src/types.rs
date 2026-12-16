@@ -125,6 +125,8 @@ pub struct CompletionItem {
     /// Replacement edit; when present it takes precedence over `insert_text`.
     /// For insert/replace edits the *insert* range is used.
     pub text_edit: Option<(TextRange, String)>,
+    /// The text to insert is a snippet template (`insertTextFormat` 2).
+    pub is_snippet: bool,
 }
 
 /// One signature of a signature-help popup.

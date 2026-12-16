@@ -673,7 +673,7 @@ pub(crate) fn client_capabilities() -> Value {
                 "dynamicRegistration": false,
                 "contextSupport": false,
                 "completionItem": {
-                    "snippetSupport": false,
+                    "snippetSupport": true,
                     "commitCharactersSupport": false,
                     "documentationFormat": ["markdown", "plaintext"],
                     "deprecatedSupport": false,
@@ -1291,7 +1291,7 @@ mod tests {
             td.completion
                 .and_then(|c| c.completion_item)
                 .and_then(|i| i.snippet_support),
-            Some(false)
+            Some(true)
         );
         assert!(td.hover.is_some() && td.signature_help.is_some());
         assert_eq!(td.definition.and_then(|d| d.link_support), Some(true));

@@ -151,6 +151,7 @@ pub(crate) fn parse_completion(
             sort_text: it.sort_text.unwrap_or_else(|| it.label.clone()),
             insert_text,
             text_edit,
+            is_snippet: it.insert_text_format == Some(lsp_types::InsertTextFormat::SNIPPET),
             label: it.label,
         });
     }
@@ -788,6 +789,18 @@ mod tests {
         let items = parse_completion(&v, None).unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].kind, CompletionKind::Other);
+    }
+
+    #[test]
+    fn insert_text_format_marks_snippets() {
+        let v = json!([
+            {"label":"for","insertText":"for ${1:i} in $0","insertTextFormat":2},
+            {"label":"plain","insertText":"plain","insertTextFormat":1},
+            {"label":"none"}
+        ]);
+        let items = parse_completion(&v, None).unwrap();
+        assert_eq!(items.iter().map(|i| i.is_snippet).collect::<Vec<_>>(), [true, false, false]);
+        assert_eq!(items[0].insert_text, "for ${1:i} in $0");
     }
 
     #[test]

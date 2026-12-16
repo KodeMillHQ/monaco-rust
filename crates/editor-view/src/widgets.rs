@@ -335,6 +335,8 @@ pub struct CompletionEntry {
     pub sort_text: String,
     /// Replace this char range instead of the word before the caret.
     pub replace: Option<(usize, usize)>,
+    /// `insert_text` is a snippet template (`$1`, `${2:default}`, `$0`).
+    pub snippet: bool,
 }
 
 pub struct CompletionPopup {
@@ -532,6 +534,7 @@ mod tests {
             filter_text: String::new(),
             sort_text: s.into(),
             replace: None,
+            snippet: false,
         };
         let mut c = CompletionPopup::new(0, vec![e("println", "2"), e("print", "1"), e("format", "3")]);
         assert_eq!(c.shown.len(), 3);
