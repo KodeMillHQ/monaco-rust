@@ -258,6 +258,36 @@ impl Buffer {
         (offset + 1).min(len)
     }
 
+    /// Chars from `offset` to the end of the text.
+    pub fn chars_forward(&self, offset: usize) -> impl Iterator<Item = char> + '_ {
+        self.rope.chars_at(offset.min(self.len_chars()))
+    }
+
+    /// Chars before `offset`, nearest first, back to the start of the text.
+    pub fn chars_backward(&self, offset: usize) -> impl Iterator<Item = char> + '_ {
+        let mut it = self.rope.chars_at(offset.min(self.len_chars()));
+        it.reverse();
+        it
+    }
+
+    /// Char column on `line` whose display column is closest to `visual`.
+    pub fn col_for_visual(&self, line: usize, visual: usize, tab_size: usize) -> usize {
+        let start = self.line_start(line);
+        let end = self.line_end(line);
+        let mut vis = 0;
+        for (col, c) in self.rope.slice(start..end).chars().enumerate() {
+            let w = match c {
+                '\t' => tab_size - vis % tab_size,
+                c => c.width().unwrap_or(0),
+            };
+            if vis + w > visual {
+                return if (visual - vis) * 2 >= w && w > 0 { col + 1 } else { col };
+            }
+            vis += w;
+        }
+        end - start
+    }
+
     // ---- bytes (for parsers) ----------------------------------------------
 
     pub fn len_bytes(&self) -> usize {
@@ -373,6 +403,26 @@ mod tests {
         assert_eq!((e.start_byte, e.old_end_byte, e.new_end_byte), (1, 3, 5));
         assert_eq!(e.new_end_point, Point { row: 1, col: 1 });
         assert_eq!(b.to_string_lossless(), "a12\n3\nxyQz");
+    }
+
+    #[test]
+    fn visual_to_col_round_trips_and_rounds_inside_tabs() {
+        let b = Buffer::new("\tab\n日本x");
+        assert_eq!(b.col_for_visual(0, 0, 4), 0);
+        assert_eq!(b.col_for_visual(0, 1, 4), 0);
+        assert_eq!(b.col_for_visual(0, 2, 4), 1);
+        assert_eq!(b.col_for_visual(0, 5, 4), 2);
+        assert_eq!(b.col_for_visual(0, 99, 4), 3);
+        assert_eq!(b.col_for_visual(1, 2, 4), 1);
+        assert_eq!(b.col_for_visual(1, 1, 4), 1);
+    }
+
+    #[test]
+    fn char_iterators_walk_both_ways() {
+        let b = Buffer::new("héllo");
+        assert_eq!(b.chars_forward(1).collect::<String>(), "éllo");
+        assert_eq!(b.chars_backward(3).collect::<String>(), "léh");
+        assert_eq!(b.chars_backward(0).count(), 0);
     }
 
     #[test]

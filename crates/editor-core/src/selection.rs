@@ -160,13 +160,28 @@ impl SelectionSet {
                 // A selection keeps its content: text typed right at either
                 // edge stays outside of it.
                 let (lo, hi) = (map_offset(edits, s.start(), Assoc::After), map_offset(edits, s.end(), Assoc::Before));
-                let (lo, hi) = (lo.min(hi), hi);
+                let lo = lo.min(hi);
                 if s.is_reversed() {
                     Selection { anchor: hi, head: lo, goal_col: None }
                 } else {
                     Selection { anchor: lo, head: hi, goal_col: None }
                 }
             }
+        })
+    }
+
+    /// Like `mapped_through`, but for edits made *to* the selected lines (indent,
+    /// comment): text inserted at the start of a range ends up inside it, text
+    /// inserted at its end stays outside, and carets move after inserted text.
+    pub fn mapped_through_keep_edges(&self, edits: &[Edit]) -> Self {
+        self.map(|s| {
+            let (lo, hi) = if s.is_empty() {
+                let p = map_offset(edits, s.head, Assoc::After);
+                (p, p)
+            } else {
+                (map_offset(edits, s.start(), Assoc::Before), map_offset(edits, s.end(), Assoc::Before))
+            };
+            if s.is_reversed() { Selection::new(hi, lo) } else { Selection::new(lo, hi) }
         })
     }
 
