@@ -64,4 +64,4 @@ KODEMILL_TEST_LIGATURE_FONT=/path/to/FiraCode-Regular.ttf cargo test -p editor-v
   operations (create/rename/delete files) are not applied.
 - Folding is indentation-based. Find rescans the whole document.
 - `rustfmt`/`clippy` are not run in this environment.
-- The workspace licence is `UNLICENSED`: nobody may reuse the code until a licence is chosen.
+- Licensed under the MIT licence (see `LICENSE`).
