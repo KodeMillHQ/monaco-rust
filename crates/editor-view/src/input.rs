@@ -77,6 +77,8 @@ pub enum Action {
     FindPrevious,
     GotoLine,
     CommandPalette,
+    /// Ask the host to open its file picker (Ctrl+P).
+    QuickOpen,
     Fold,
     Unfold,
     FoldAll,
@@ -196,6 +198,7 @@ pub fn action_table(page_rows: usize) -> Vec<ActionInfo> {
         r(Action::FindNext, "Find Next", Some((Key::F(3), Mods::NONE))),
         r(Action::FindPrevious, "Find Previous", Some((Key::F(3), Mods::SHIFT))),
         r(Action::GotoLine, "Go to Line/Column...", Some((k('g'), Mods::CTRL))),
+        r(Action::QuickOpen, "Go to File...", Some((k('p'), Mods::CTRL))),
         r(Action::CommandPalette, "Show All Commands", Some((Key::F(1), Mods::NONE))),
         r(Action::CommandPalette, "Show All Commands (Ctrl+Shift+P)", Some((k('p'), Mods::CTRL_SHIFT))),
         r(Action::GotoBracket, "Go to Bracket", Some((k('\\'), Mods::CTRL_SHIFT))),

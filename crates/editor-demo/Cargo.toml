@@ -1,0 +1,24 @@
+[package]
+name = "editor-demo"
+description = "Demo application for the editor: one window, a file or a diff."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "editor-demo"
+path = "src/main.rs"
+
+[dependencies]
+editor-core = { path = "../editor-core" }
+editor-syntax = { path = "../editor-syntax" }
+editor-lsp = { path = "../editor-lsp" }
+editor-view = { path = "../editor-view" }
+editor-gpu = { path = "../editor-gpu" }
+winit = "0.30.13"
+pollster = "1.0.3"
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
+wgpu = "31.0.1"
+
+[lints]
+workspace = true

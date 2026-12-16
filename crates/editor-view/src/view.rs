@@ -23,6 +23,8 @@ pub enum ViewEvent {
     RequestHover { offset: usize },
     RequestSignatureHelp { offset: usize },
     RequestDefinition { offset: usize },
+    /// The user asked for the file picker: answer with `EditorView::open_picker`.
+    RequestQuickOpen,
     /// A custom picker row was chosen (index given to `open_picker`).
     PickerChosen(usize),
 }
@@ -740,6 +742,7 @@ impl EditorView {
                 self.picker = Some(p);
             }
             Action::CommandPalette => self.open_palette(),
+            Action::QuickOpen => self.events.push(ViewEvent::RequestQuickOpen),
             Action::Fold => self.fold_at_caret(true),
             Action::Unfold => self.fold_at_caret(false),
             Action::ToggleFold => {
