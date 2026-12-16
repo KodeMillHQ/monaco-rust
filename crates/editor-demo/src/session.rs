@@ -727,6 +727,7 @@ impl Session {
             let is_active = i == self.active;
             if is_active {
                 wake |= view.tick(now);
+                redraw |= view.take_repaint();
             }
             tab.lsp.flush(view, false);
             let out = tab.lsp.pump(view);

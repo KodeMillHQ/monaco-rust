@@ -193,7 +193,7 @@ fn ligatures_are_off_by_default_and_change_nothing_without_a_ligature_font() {
     // the system default font may or may not have ligatures; with ligatures on, every drawn
     // char is either the original or a virtual glyph standing in for a run of them
     let on = glyph_chars(&mut v);
-    assert!(on.iter().all(|c| plain.contains(c) || *c as u32 >= 0xF0000), "{on:?}");
+    assert!(on.iter().all(|c| plain.contains(c) || *c as u32 >= 0x10_0000), "{on:?}");
     v.options.ligatures = false;
     assert_eq!(glyph_chars(&mut v), plain);
 }
@@ -208,11 +208,11 @@ fn a_ligature_font_draws_virtual_glyphs_for_symbol_runs() {
     let size = v.glyphs.metrics().font_size;
     v.glyphs = GlyphCache::with_fonts(Some("Fira Code"), size, vec![font]);
     let plain = glyph_chars(&mut v);
-    assert!(plain.iter().all(|c| (*c as u32) < 0xF0000));
+    assert!(plain.iter().all(|c| (*c as u32) < 0x10_0000));
 
     v.options.ligatures = true;
     let lig = glyph_chars(&mut v);
-    let virtuals = lig.iter().filter(|c| **c as u32 >= 0xF0000).count();
+    let virtuals = lig.iter().filter(|c| **c as u32 >= 0x10_0000).count();
     assert!(virtuals >= 6, "expected glyphs for != -> == => >= && www, got {virtuals}: {lig:?}");
     // the letters around the symbol runs are still plain
     assert!(lig.contains(&'i') && lig.contains(&'f') && lig.contains(&'a'));
@@ -246,10 +246,10 @@ fn editing_a_ligature_run_replans_it() {
     v.glyphs = GlyphCache::with_fonts(Some("Fira Code"), size, vec![font]);
     v.options.ligatures = true;
     let before = glyph_chars(&mut v);
-    assert!(before.iter().any(|c| *c as u32 >= 0xF0000));
+    assert!(before.iter().any(|c| *c as u32 >= 0x10_0000));
     // break the arrow: "a - > b"
     v.editor.set_selections(SelectionSet::single(Selection::caret(3)));
     v.handle(InputEvent::Text(" ".into()));
     let after = glyph_chars(&mut v);
-    assert!(after.iter().all(|c| (*c as u32) < 0xF0000), "a space splits the run: {after:?}");
+    assert!(after.iter().all(|c| (*c as u32) < 0x10_0000), "a space splits the run: {after:?}");
 }

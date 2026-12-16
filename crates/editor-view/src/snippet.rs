@@ -350,7 +350,7 @@ pub fn builtin(lang: editor_syntax::Lang) -> Vec<Snippet> {
             s("if", "if", "if ${1:cond} {\n\t$0\n}"),
             s("match", "match", "match ${1:value} {\n\t${2:pattern} => ${3:expr},\n\t_ => $0,\n}"),
             s("test", "test function", "#[test]\nfn ${1:name}() {\n\t$0\n}"),
-            s("println", "println!", "println!(\"${1:{}}\"${2});$0"),
+            s("println", "println!", "println!(\"${1:{\\}}\"${2});$0"),
         ],
         JavaScript | TypeScript | Tsx => vec![
             s("function", "function", "function ${1:name}(${2}) {\n\t$0\n}"),
@@ -455,6 +455,14 @@ mod tests {
         let e = expand("if ($1) {\n\t$0\n}", "    ", &Vars::default());
         assert_eq!(e.text, "if () {\n    \t\n    }");
         assert_eq!(stops(&e), [(1, vec![(4, 4)]), (0, vec![(13, 13)])]);
+    }
+
+    #[test]
+    fn the_println_snippet_keeps_its_braces() {
+        let body = builtin(editor_syntax::Lang::Rust).into_iter().find(|s| s.prefix == "println").unwrap().body;
+        let e = expand(&body, "", &Vars::default());
+        assert_eq!(e.text, "println!(\"{}\");");
+        assert_eq!(e.stops[0].ranges, [(10, 12)], "the placeholder holds the braces");
     }
 
     #[test]

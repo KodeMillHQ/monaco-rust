@@ -112,6 +112,20 @@ pub struct LanguageFeatures {
     pub signature_triggers: Vec<char>,
 }
 
+/// Bracket nesting levels (see `brackets`). On a large document an edit keeps
+/// the old levels, moved along with the text, until typing pauses.
+#[derive(Clone, Debug)]
+pub(crate) struct BracketCache {
+    pub version: u64,
+    pub items: Vec<(usize, u8)>,
+    pub exact: bool,
+}
+
+/// Documents up to this many lines are re-scanned for brackets on every edit.
+const BRACKETS_SYNC_LINES: usize = 2_000;
+/// Larger ones are re-scanned this long after the last edit.
+const BRACKETS_IDLE: Duration = Duration::from_millis(150);
+
 /// A snippet being filled in: its tab stops (document offsets) and the one being edited.
 #[derive(Clone, Debug)]
 pub(crate) struct SnippetSession {
@@ -183,7 +197,11 @@ pub struct EditorView {
     /// Row layout while soft wrap is on (folds and wrapped lines together).
     pub(crate) wrap: Option<WrapMap>,
     /// Bracket levels of the whole document (see `brackets`), for one buffer version.
-    pub(crate) bracket_cache: Option<(u64, Vec<(usize, u8)>)>,
+    pub(crate) bracket_cache: Option<BracketCache>,
+    /// When the bracket levels of a large document are recomputed after edits.
+    bracket_due: Option<Instant>,
+    /// Something changed outside an input event (see `take_repaint`).
+    repaint: bool,
     pub find: Option<FindWidget>,
     pub peek: Option<PeekBox>,
     /// What a confirmed input prompt is for.
@@ -251,6 +269,8 @@ impl EditorView {
             max_line_len: 0,
             wrap: None,
             bracket_cache: None,
+            bracket_due: None,
+            repaint: false,
             find: None,
             peek: None,
             input_for: None,
@@ -757,7 +777,8 @@ impl EditorView {
         }
         self.derived_version = Some(buf.version());
         let lines = buf.len_lines();
-        self.bracket_cache = self.options.bracket_colors.then(|| (buf.version(), crate::brackets::compute(buf, &self.highlighter)));
+        self.refresh_brackets();
+        let buf = self.editor.buffer();
         if lines <= 200_000 {
             self.max_line_len = (0..lines).map(|l| buf.line_len(l)).max().unwrap_or(0);
             let ranges = if self.options.folding || self.options.sticky_scroll || self.options.breadcrumbs { compute_folds(buf, self.editor.config.tab_size) } else { Vec::new() };
@@ -816,6 +837,13 @@ impl EditorView {
                 for a in &mut self.fold_anchors {
                     *a = map_offset(&c.edits, *a, Assoc::Before);
                 }
+                if let Some(bc) = self.bracket_cache.as_mut().filter(|_| self.options.bracket_colors) {
+                    // keep the levels on their brackets until the next scan
+                    for (o, _) in &mut bc.items {
+                        *o = map_offset(&c.edits, *o, Assoc::After);
+                    }
+                    bc.exact = false;
+                }
                 if let Some(s) = self.snippet.as_mut() {
                     let active = s.active;
                     for (i, stop) in s.stops.iter_mut().enumerate() {
@@ -872,7 +900,53 @@ impl EditorView {
                 self.resolve_hover(off);
             }
         }
-        self.options.cursor_blink && self.window_focused || self.hover_pending.is_some()
+        if self.bracket_due.is_some_and(|due| now >= due) {
+            self.bracket_due = None;
+            self.recompute_brackets();
+            self.repaint = true;
+        }
+        self.options.cursor_blink && self.window_focused || self.hover_pending.is_some() || self.bracket_due.is_some()
+    }
+
+    /// True once after the view changed by itself (a delayed bracket scan
+    /// finished); the host should draw another frame.
+    pub fn take_repaint(&mut self) -> bool {
+        std::mem::take(&mut self.repaint)
+    }
+
+    /// Are the bracket colours from a scan of the current text? (False for a
+    /// large document between an edit and the scan that follows when typing pauses.)
+    pub fn brackets_exact(&self) -> bool {
+        self.bracket_cache.as_ref().is_some_and(|c| c.exact && c.version == self.editor.buffer().version())
+    }
+
+    fn recompute_brackets(&mut self) {
+        let buf = self.editor.buffer();
+        self.bracket_cache = Some(BracketCache { version: buf.version(), items: crate::brackets::compute(buf, &self.highlighter), exact: true });
+    }
+
+    fn refresh_brackets(&mut self) {
+        if !self.options.bracket_colors {
+            self.bracket_cache = None;
+            self.bracket_due = None;
+            return;
+        }
+        let buf = self.editor.buffer();
+        let version = buf.version();
+        if self.bracket_cache.as_ref().is_some_and(|c| c.exact && c.version == version) {
+            return;
+        }
+        if buf.len_lines() <= BRACKETS_SYNC_LINES || self.bracket_cache.is_none() {
+            self.bracket_due = None;
+            self.recompute_brackets();
+        } else {
+            // large document: keep the moved levels, scan when typing pauses
+            if let Some(c) = self.bracket_cache.as_mut() {
+                c.version = version;
+                c.exact = false;
+            }
+            self.bracket_due = Some(self.now + BRACKETS_IDLE);
+        }
     }
 
     /// Whether the minimap slider should be drawn (Monaco: on mouse-over or while dragging).
@@ -932,7 +1006,7 @@ impl EditorView {
         let caret = self.editor.selections().primary().head;
         let anchor = caret - buf.chars_backward(caret).take_while(|&c| editor_core::motion::is_word_char(c)).count();
         let typed = buf.slice_to_string(anchor..caret);
-        if !typed.is_empty() {
+        if !typed.is_empty() && !self.in_prose(caret) {
             items.extend(self.snippets.iter().filter(|s| s.prefix.starts_with(&typed)).map(|s| CompletionEntry {
                 label: s.prefix.clone(),
                 detail: s.description.clone(),
@@ -1036,7 +1110,7 @@ impl EditorView {
         if self.features.signature && self.features.signature_triggers.contains(&c) {
             self.events.push(ViewEvent::RequestSignatureHelp { offset: caret });
         }
-        if self.completion.is_none() && !self.features.completion && !self.snippets.is_empty() && !self.editor.selections().is_multi() && editor_core::motion::is_word_char(c) {
+        if self.completion.is_none() && !self.features.completion && !self.snippets.is_empty() && !self.editor.selections().is_multi() && editor_core::motion::is_word_char(c) && !self.in_prose(caret) {
             let n = self.editor.buffer().chars_backward(caret).take_while(|&c| editor_core::motion::is_word_char(c)).count();
             if n >= 2 {
                 self.set_completions(Vec::new());
@@ -1139,6 +1213,16 @@ impl EditorView {
 
     // ---- snippets -------------------------------------------------------------------------
 
+    /// Is the character before `offset` inside a comment or a string? Snippets
+    /// stay out of prose, the way editors keep quick suggestions out of it.
+    fn in_prose(&self, offset: usize) -> bool {
+        let buf = self.editor.buffer();
+        let p = buf.offset_to_position(offset);
+        let col = p.col.saturating_sub(1);
+        let spans = self.highlighter.spans_for_lines(buf, p.line, p.line + 1);
+        spans.first().is_some_and(|sp| sp.iter().any(|s| s.start_col <= col && col < s.end_col && matches!(s.kind, editor_syntax::TokenKind::String | editor_syntax::TokenKind::Comment)))
+    }
+
     /// Replace the snippets that complete by prefix.
     pub fn set_snippets(&mut self, snippets: Vec<Snippet>) {
         self.snippets = snippets;
@@ -1218,7 +1302,7 @@ impl EditorView {
             return false;
         }
         let sel = *self.editor.selections().primary();
-        if !sel.is_empty() {
+        if !sel.is_empty() || self.in_prose(sel.head) {
             return false;
         }
         let buf = self.editor.buffer();

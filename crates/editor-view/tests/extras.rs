@@ -604,3 +604,176 @@ fn read_only_views_ignore_snippets() {
     v.insert_snippet("abc");
     assert_eq!(v.editor.text(), "x");
 }
+
+// ---- snippets stay out of prose -----------------------------------------------------------------
+
+fn type_chars(v: &mut EditorView, s: &str) {
+    for c in s.chars() {
+        text(v, &c.to_string());
+    }
+}
+
+#[test]
+fn comments_and_strings_do_not_open_the_snippet_popup_so_enter_is_a_newline() {
+    let mut v = view("");
+    type_chars(&mut v, "// fix the flaky test");
+    assert!(v.completion.is_none(), "no snippet popup inside a comment");
+    key(&mut v, Key::Enter, Mods::NONE);
+    assert_eq!(v.editor.text(), "// fix the flaky test\n");
+
+    let mut v = view("let s = \"\";");
+    v.editor.set_selections(SelectionSet::single(Selection::caret(9))); // between the quotes
+    type_chars(&mut v, "main");
+    assert_eq!(v.editor.text(), "let s = \"main\";");
+    assert!(v.completion.is_none(), "none inside a string either");
+}
+
+#[test]
+fn tab_after_a_prefix_inside_a_comment_just_indents() {
+    let mut v = view("");
+    type_chars(&mut v, "// test");
+    key(&mut v, Key::Tab, Mods::NONE);
+    // Tab moves to the next tab stop (column 8) instead of expanding the `test` snippet
+    assert_eq!(v.editor.text(), "// test ", "the `test` snippet is not expanded in a comment");
+    assert!(!v.snippet_active());
+}
+
+#[test]
+fn server_completions_in_a_comment_do_not_get_snippets_mixed_in() {
+    let mut v = view("// the te");
+    key(&mut v, Key::End, Mods::NONE);
+    v.set_completions(Vec::new());
+    assert!(v.completion.is_none());
+}
+
+#[test]
+fn code_outside_comments_still_gets_snippets_after_a_comment_line() {
+    let mut v = view("// note\n");
+    key(&mut v, Key::End, Mods::CTRL);
+    type_chars(&mut v, "ma");
+    assert!(v.completion.as_ref().is_some_and(|p| p.all.iter().any(|e| e.label == "main")));
+}
+
+// ---- bracket colours on large documents ----------------------------------------------------
+
+fn big_doc() -> String {
+    let mut s = String::from("fn f() { ((x)) }\n");
+    for i in 0..2500 {
+        s.push_str(&format!("let v{i} = {i};\n"));
+    }
+    s
+}
+
+#[test]
+fn small_documents_rescan_brackets_on_every_edit() {
+    let mut v = view("fn f() { ((x)) }\n");
+    let th = v.theme.clone();
+    key(&mut v, Key::Home, Mods::CTRL);
+    text(&mut v, "(");
+    assert!(v.brackets_exact());
+    // the new '(' is colourised at once (it is unmatched, so flagged)
+    let opens = glyph_colors(&mut v, '(');
+    assert_eq!(opens[0], th.bracket_unmatched);
+}
+
+#[test]
+fn large_documents_keep_the_levels_through_an_edit_and_rescan_when_typing_pauses() {
+    use std::time::{Duration, Instant};
+    let mut v = view(&big_doc());
+    let th = v.theme.clone();
+    let before = glyph_colors(&mut v, '(');
+    assert_eq!(before[0], th.bracket_colors[0]);
+    assert!(v.brackets_exact(), "the first scan of a document is immediate");
+
+    let t0 = Instant::now();
+    v.tick(t0);
+    key(&mut v, Key::Home, Mods::CTRL);
+    text(&mut v, "z"); // shifts every bracket on the line by one column
+    assert!(!v.brackets_exact(), "no full scan on the keystroke");
+    // the colours moved with their brackets
+    let after = glyph_colors(&mut v, '(');
+    assert_eq!(after[..3], before[..3], "levels follow the text across the edit");
+
+    // before the pause nothing is rescanned
+    assert!(v.tick(t0 + Duration::from_millis(50)), "the host is asked to keep ticking");
+    assert!(!v.brackets_exact());
+    assert!(!v.take_repaint());
+    // after it the scan runs and a repaint is requested once
+    v.tick(t0 + Duration::from_millis(400));
+    assert!(v.brackets_exact());
+    assert!(v.take_repaint());
+    assert!(!v.take_repaint());
+}
+
+#[test]
+fn typing_keeps_postponing_the_rescan_of_a_large_document() {
+    use std::time::{Duration, Instant};
+    let mut v = view(&big_doc());
+    let t0 = Instant::now();
+    v.tick(t0);
+    key(&mut v, Key::Home, Mods::CTRL);
+    text(&mut v, "a");
+    v.tick(t0 + Duration::from_millis(100));
+    text(&mut v, "b");
+    v.tick(t0 + Duration::from_millis(200)); // 100 ms after the last edit: still waiting
+    assert!(!v.brackets_exact());
+    v.tick(t0 + Duration::from_millis(600));
+    assert!(v.brackets_exact());
+}
+
+// ---- cost of the whole-document passes on a large file -----------------------------------------
+
+/// Not a pass/fail check of speed on every run: `cargo test --release -p editor-view --test extras
+/// -- --ignored --nocapture keystroke_cost` prints what one keystroke costs on a ~20k-line file.
+#[test]
+#[ignore]
+fn keystroke_cost_on_a_large_file() {
+    use std::time::Instant;
+    fn collect(dir: &std::path::Path, out: &mut String, limit: usize) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if out.lines().count() > limit {
+                return;
+            }
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n != "target" && n != ".git") {
+                    collect(&p, out, limit);
+                }
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                if let Ok(t) = std::fs::read_to_string(&p) {
+                    out.push_str(&t);
+                }
+            }
+        }
+    }
+    let mut src = String::new();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    while src.lines().count() < 20_000 {
+        collect(&root.join("crates"), &mut src, 25_000);
+        if src.is_empty() {
+            return;
+        }
+        let again = src.clone();
+        if src.lines().count() < 20_000 {
+            src.push_str(&again);
+        }
+    }
+    let lines = src.lines().count();
+    for (label, on) in [("bracket colours ON ", true), ("bracket colours OFF", false)] {
+        let mut v = EditorView::new(&src, 1.0, 900.0, 500.0);
+        v.set_language(Some(Lang::Rust));
+        v.options.bracket_colors = on;
+        let mid = v.editor.buffer().line_start(lines / 2);
+        v.editor.set_selections(SelectionSet::single(Selection::caret(mid)));
+        let _ = v.paint();
+        let n = 20;
+        let t = Instant::now();
+        for _ in 0..n {
+            text(&mut v, "x");
+            let _ = v.paint();
+        }
+        let per = t.elapsed() / n;
+        println!("{label}: {lines} lines, keystroke + repaint = {per:?}");
+    }
+}

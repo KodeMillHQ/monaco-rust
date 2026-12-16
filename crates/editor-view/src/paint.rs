@@ -549,9 +549,9 @@ impl EditorView {
 
         // bracket colours of the visible rows
         let brackets: std::collections::HashMap<usize, u8> = match &self.bracket_cache {
-            Some((v, items)) if *v == buf.version() => {
-                let from = items.partition_point(|&(o, _)| o < first_off);
-                items[from..].iter().take_while(|&&(o, _)| o <= last_off).copied().collect()
+            Some(c) if c.version == buf.version() => {
+                let from = c.items.partition_point(|&(o, _)| o < first_off);
+                c.items[from..].iter().take_while(|&&(o, _)| o <= last_off).copied().collect()
             }
             _ => Default::default(),
         };
@@ -601,7 +601,7 @@ impl EditorView {
                         Some(sp) if sp.start_col <= col => th.token_color(sp.kind),
                         _ => th.foreground,
                     };
-                    if let Some(&lv) = brackets.get(&(buf.line_start(r.line) + col)) {
+                    if let Some(&lv) = brackets.get(&(buf.line_start(r.line) + col)).filter(|_| matches!(ch, '(' | ')' | '[' | ']' | '{' | '}')) {
                         color = if lv == crate::brackets::UNMATCHED { th.bracket_unmatched } else { th.bracket_colors[lv as usize % 3] };
                     }
                     cv.glyph(x, r.y, ch, color);

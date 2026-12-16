@@ -44,8 +44,9 @@ const SYMBOL_FALLBACKS: &[&str] = &["Noto Emoji", "Symbola", "Noto Sans Symbols 
 const PREFERRED: &[&str] = &["JetBrains Mono", "Fira Code", "Source Code Pro", "Cascadia Code", "DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono", "Menlo", "Consolas"];
 
 /// First private-use char handed out for glyphs that are not a font's plain
-/// glyph for one character (ligatures and contextual alternates).
-const VIRTUAL_BASE: u32 = 0xF0000;
+/// glyph for one character (ligatures and contextual alternates). Plane 16
+/// (PUA-B) is used because icon fonts put their glyphs in plane 15 and the BMP.
+const VIRTUAL_BASE: u32 = 0x10_0000;
 /// Stop handing out virtual glyphs beyond this many.
 const VIRTUAL_LIMIT: usize = 20_000;
 
