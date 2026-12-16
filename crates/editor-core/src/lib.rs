@@ -6,6 +6,7 @@
 pub mod buffer;
 pub mod document;
 pub mod edit;
+pub mod find;
 pub mod editor;
 pub mod motion;
 pub mod selection;
@@ -16,3 +17,4 @@ pub use edit::{Assoc, Edit, EditError, map_offset, normalize};
 pub use selection::{Selection, SelectionSet};
 pub use editor::{Command, Editor, EditorConfig, LanguageConfig, Output};
 pub use motion::{Motion, find_matching_bracket, word_at};
+pub use find::{FindOptions, FindSession, Matcher, parse_goto};

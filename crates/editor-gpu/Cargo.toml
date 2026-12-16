@@ -1,0 +1,12 @@
+[package]
+name = "editor-gpu"
+description = "wgpu renderer for editor-view frames."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+editor-view = { path = "../editor-view" }
+
+[lints]
+workspace = true
