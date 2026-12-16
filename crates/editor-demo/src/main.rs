@@ -24,6 +24,8 @@ OPTIONS
   --collapse              (diff) collapse unchanged regions
   --edit                  (diff) make the right-hand file editable (Ctrl+S saves it)
   --no-lsp                do not start a language server
+  --ligatures             draw the font's ligatures (->, !=, www ...); needs a font that has them
+  --font-file FILE.ttf    add a font file and use it (repeatable)
   --screenshot OUT.png    render one frame to a PNG and exit (no window)
   --gpu                   (with --screenshot) render on the GPU instead of the software reference
   --size WxH              (with --screenshot) frame size in pixels, default 1200x800
@@ -42,6 +44,8 @@ struct Args {
     inline: bool,
     collapse: bool,
     edit: bool,
+    ligatures: bool,
+    fonts: Vec<PathBuf>,
     lsp: bool,
     screenshot: Option<PathBuf>,
     gpu: bool,
@@ -51,7 +55,7 @@ struct Args {
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
-    let mut a = Args { files: Vec::new(), diff: None, light: false, inline: false, collapse: false, edit: false, lsp: true, screenshot: None, gpu: false, size: (1200, 800), scale: 1.0, keys: String::new() };
+    let mut a = Args { files: Vec::new(), diff: None, light: false, inline: false, collapse: false, edit: false, ligatures: false, fonts: Vec::new(), lsp: true, screenshot: None, gpu: false, size: (1200, 800), scale: 1.0, keys: String::new() };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
@@ -62,6 +66,8 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--collapse" => a.collapse = true,
             "--edit" => a.edit = true,
             "--no-lsp" => a.lsp = false,
+            "--ligatures" => a.ligatures = true,
+            "--font-file" => a.fonts.push(value("--font-file")?.into()),
             "--gpu" => a.gpu = true,
             "--screenshot" => a.screenshot = Some(value("--screenshot")?.into()),
             "--keys" => a.keys = value("--keys")?,
@@ -84,6 +90,17 @@ fn parse_args() -> Result<Option<Args>, String> {
 
 fn build_session(a: &Args, w: f32, h: f32, scale: f32, headless: bool) -> Session {
     let mut s = Session::new(w, h, scale, !headless);
+    if !a.fonts.is_empty() {
+        let mut data = Vec::new();
+        for p in &a.fonts {
+            match std::fs::read(p) {
+                Ok(d) => data.push(d),
+                Err(e) => eprintln!("cannot read font {}: {e}", p.display()),
+            }
+        }
+        s.set_fonts(data);
+    }
+    s.set_ligatures(a.ligatures);
     if let Some((x, y)) = &a.diff {
         s.open_diff(x, y);
         if let Content::Diff(v) = s.content_mut() {

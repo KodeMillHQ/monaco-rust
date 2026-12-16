@@ -236,6 +236,7 @@ impl EditorView {
     /// Render the current state.
     pub fn paint(&mut self) -> Frame {
         self.clamp_scroll();
+        self.plan_ligatures();
         if let Some(f) = self.find.as_mut() {
             f.session.refresh(self.editor.buffer());
         }
@@ -275,6 +276,57 @@ impl EditorView {
     }
 
     /// Every display row in the viewport, top to bottom.
+    /// Ask the font how the symbol runs of the visible text should look, and
+    /// remember which cells draw a ligature glyph instead of their character.
+    fn plan_ligatures(&mut self) {
+        self.lig_map.clear();
+        if !self.options.ligatures {
+            return;
+        }
+        let g = self.geometry();
+        for r in self.visible_rows(&g) {
+            if self.bidi_line(r.line).is_some() {
+                continue;
+            }
+            let chars: Vec<char> = self.editor.buffer().line_text(r.line).chars().collect();
+            let end = r.seg.end_col.min(chars.len());
+            let mut i = r.seg.start_col;
+            while i < end {
+                let c = chars[i];
+                let sym = |c: char| c.is_ascii_punctuation() && !matches!(c, '"' | '\'' | '`' | '_');
+                let mut j = i + 1;
+                if sym(c) {
+                    while j < end && sym(chars[j]) {
+                        j += 1;
+                    }
+                } else if c == 'w' {
+                    while j < end && chars[j] == 'w' {
+                        j += 1;
+                    }
+                    if j - i < 3 {
+                        i = j;
+                        continue;
+                    }
+                    // "www" ligates inside longer words too, but only as a group of three
+                    j = i + 3;
+                } else {
+                    i += 1;
+                    continue;
+                }
+                let token: String = chars[i..j].iter().collect();
+                if let Some(plan) = self.glyphs.token_glyphs(&token, crate::frame::GlyphStyle::default()) {
+                    for cell in 0..token.len() {
+                        self.lig_map.insert((r.line, i + cell), None);
+                    }
+                    for tg in plan.iter() {
+                        self.lig_map.insert((r.line, i + tg.cell), Some(tg.ch));
+                    }
+                }
+                i = j;
+            }
+        }
+    }
+
     fn visible_rows(&self, g: &Geometry) -> Vec<VRow> {
         let rows = self.total_rows();
         let first = (self.scroll_y / g.line_h).floor() as usize;
@@ -534,6 +586,11 @@ impl EditorView {
                 if x > right && bd.is_none() {
                     break;
                 }
+                let ch = match self.lig_map.get(&(r.line, col)) {
+                    Some(Some(v)) => *v,
+                    Some(None) => continue,
+                    None => ch,
+                };
                 // a combining mark rides on the cell of the character before it
                 if w > 0 {
                     base_x = x;

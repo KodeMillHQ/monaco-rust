@@ -61,6 +61,8 @@ pub struct ViewOptions {
     pub builtin_snippets: bool,
     /// Lay out right-to-left text with the bidirectional algorithm.
     pub bidi: bool,
+    /// Draw the ligatures of the font (`->`, `!=`, `www`…). Needs a font that has them.
+    pub ligatures: bool,
     pub word_highlight: bool,
     pub status_bar: bool,
     pub read_only: bool,
@@ -83,6 +85,7 @@ impl Default for ViewOptions {
             breadcrumbs: false,
             builtin_snippets: true,
             bidi: true,
+            ligatures: false,
             word_highlight: true,
             status_bar: true,
             read_only: false,
@@ -192,6 +195,8 @@ pub struct EditorView {
     pub menu: Option<ContextMenu>,
     /// Snippets that complete by prefix.
     pub(crate) snippets: Vec<Snippet>,
+    /// Per `(line, column)` of the visible text: the ligature glyph to draw there, or `None` to draw nothing.
+    pub(crate) lig_map: std::collections::HashMap<(usize, usize), Option<char>>,
     /// Bidi layout of lines with right-to-left text, for one buffer version and tab size.
     bidi_cache: std::cell::RefCell<((u64, usize), std::collections::HashMap<usize, Option<std::rc::Rc<crate::bidi::LineBidi>>>)>,
     pub(crate) snippet: Option<SnippetSession>,
@@ -254,6 +259,7 @@ impl EditorView {
             picker: None,
             menu: None,
             snippets: Vec::new(),
+            lig_map: Default::default(),
             bidi_cache: Default::default(),
             snippet: None,
             snippet_busy: false,
@@ -339,6 +345,15 @@ impl EditorView {
     pub fn set_scale(&mut self, scale: f32) {
         self.scale = scale;
         self.glyphs.set_font_size((self.options.font_pt * scale).round());
+        self.sync_layout();
+        self.clamp_scroll();
+    }
+
+    /// Use `family` (or the best installed monospace font) with `extra_fonts`
+    /// (TTF/OTF file contents) added to the system fonts.
+    pub fn set_fonts(&mut self, family: Option<&str>, extra_fonts: Vec<Vec<u8>>) {
+        self.glyphs = GlyphCache::with_fonts(family, (self.options.font_pt * self.scale).round(), extra_fonts);
+        self.derived_version = None;
         self.sync_layout();
         self.clamp_scroll();
     }
@@ -1445,6 +1460,18 @@ impl EditorView {
                 self.reveal_caret();
             }
             Action::ToggleMinimap => self.options.minimap = !self.options.minimap,
+            Action::ToggleStickyScroll => self.options.sticky_scroll = !self.options.sticky_scroll,
+            Action::ToggleBreadcrumbs => {
+                self.options.breadcrumbs = !self.options.breadcrumbs;
+                self.sync_layout();
+                self.clamp_scroll();
+                self.reveal_caret();
+            }
+            Action::ToggleBracketColors => {
+                self.options.bracket_colors = !self.options.bracket_colors;
+                self.derived_version = None;
+            }
+            Action::ToggleLigatures => self.options.ligatures = !self.options.ligatures,
             Action::ToggleIndentGuides => self.options.indent_guides = !self.options.indent_guides,
             Action::ToggleLineNumbers => self.options.line_numbers = !self.options.line_numbers,
             Action::ZoomIn => self.zoom(1.0),

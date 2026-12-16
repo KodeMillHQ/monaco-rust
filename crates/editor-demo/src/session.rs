@@ -54,6 +54,8 @@ pub struct Session {
     #[cfg(test)]
     server_override: Option<editor_lsp::ServerTemplate>,
     pub message: String,
+    ligatures: bool,
+    fonts: Vec<Vec<u8>>,
 }
 
 /// What a `tick` found out.
@@ -96,6 +98,8 @@ impl Session {
             #[cfg(test)]
             server_override: None,
             message: String::new(),
+            ligatures: false,
+            fonts: Vec::new(),
         };
         s.push_untitled();
         s
@@ -118,8 +122,32 @@ impl Session {
         (self.height - self.tab_h()).max(1.0)
     }
 
+    /// Add font files (TTF/OTF bytes) and use the first one's family in every tab.
+    pub fn set_fonts(&mut self, fonts: Vec<Vec<u8>>) {
+        self.fonts = fonts;
+        let fonts = self.fonts.clone();
+        for t in &mut self.tabs {
+            if let Content::Edit(v) = &mut t.content {
+                v.set_fonts(None, fonts.clone());
+            }
+        }
+    }
+
+    pub fn set_ligatures(&mut self, on: bool) {
+        self.ligatures = on;
+        for t in &mut self.tabs {
+            if let Content::Edit(v) = &mut t.content {
+                v.options.ligatures = on;
+            }
+        }
+    }
+
     fn make_edit_tab(&self) -> Tab {
         let mut v = EditorView::new("", self.scale, self.width, self.view_height_guess());
+        v.options.ligatures = self.ligatures;
+        if !self.fonts.is_empty() {
+            v.set_fonts(None, self.fonts.clone());
+        }
         v.set_theme(if self.light { Theme::light() } else { Theme::dark() });
         Tab { content: Content::Edit(Box::new(v)), path: None, lsp: self.new_glue(), peek_target: None }
     }

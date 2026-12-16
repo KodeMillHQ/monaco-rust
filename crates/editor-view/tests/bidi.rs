@@ -169,3 +169,87 @@ fn a_rendered_line_of_mixed_scripts() {
     std::fs::create_dir_all(&dir).unwrap();
     img.save_png(&dir.join("bidi_mixed.png")).unwrap();
 }
+
+// ---- ligatures --------------------------------------------------------------------------------
+
+use editor_view::GlyphCache;
+
+fn ligature_font() -> Option<Vec<u8>> {
+    std::fs::read(std::env::var_os("KODEMILL_TEST_LIGATURE_FONT")?).ok()
+}
+
+fn glyph_chars(v: &mut EditorView) -> Vec<char> {
+    row_glyphs(v).into_iter().map(|x| x.1).collect()
+}
+
+const LIG_LINE: &str = "if a != b -> c == d => e >= f && g www\n";
+
+#[test]
+fn ligatures_are_off_by_default_and_change_nothing_without_a_ligature_font() {
+    let mut v = view(LIG_LINE);
+    assert!(!v.options.ligatures);
+    let plain = glyph_chars(&mut v);
+    v.options.ligatures = true;
+    // the system default font may or may not have ligatures; with ligatures on, every drawn
+    // char is either the original or a virtual glyph standing in for a run of them
+    let on = glyph_chars(&mut v);
+    assert!(on.iter().all(|c| plain.contains(c) || *c as u32 >= 0xF0000), "{on:?}");
+    v.options.ligatures = false;
+    assert_eq!(glyph_chars(&mut v), plain);
+}
+
+#[test]
+fn a_ligature_font_draws_virtual_glyphs_for_symbol_runs() {
+    let Some(font) = ligature_font() else {
+        eprintln!("KODEMILL_TEST_LIGATURE_FONT not set: skipped");
+        return;
+    };
+    let mut v = view(LIG_LINE);
+    let size = v.glyphs.metrics().font_size;
+    v.glyphs = GlyphCache::with_fonts(Some("Fira Code"), size, vec![font]);
+    let plain = glyph_chars(&mut v);
+    assert!(plain.iter().all(|c| (*c as u32) < 0xF0000));
+
+    v.options.ligatures = true;
+    let lig = glyph_chars(&mut v);
+    let virtuals = lig.iter().filter(|c| **c as u32 >= 0xF0000).count();
+    assert!(virtuals >= 6, "expected glyphs for != -> == => >= && www, got {virtuals}: {lig:?}");
+    // the letters around the symbol runs are still plain
+    assert!(lig.contains(&'i') && lig.contains(&'f') && lig.contains(&'a'));
+
+    // the grid does not move: caret positions are the same with and without ligatures
+    let before = v.xy_of_offset(12);
+    v.options.ligatures = false;
+    assert_eq!(v.xy_of_offset(12), before);
+    v.options.ligatures = true;
+
+    // look at it: the same line with and without ligatures
+    let shot = |v: &mut EditorView, name: &str| {
+        let frame = v.paint();
+        let img = raster::render(&frame, &mut v.glyphs);
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/shots");
+        std::fs::create_dir_all(&dir).unwrap();
+        img.save_png(&dir.join(format!("{name}.png"))).unwrap();
+    };
+    shot(&mut v, "lig_on");
+    v.options.ligatures = false;
+    shot(&mut v, "lig_off");
+}
+
+#[test]
+fn editing_a_ligature_run_replans_it() {
+    let Some(font) = ligature_font() else {
+        return;
+    };
+    let mut v = view("a -> b\n");
+    let size = v.glyphs.metrics().font_size;
+    v.glyphs = GlyphCache::with_fonts(Some("Fira Code"), size, vec![font]);
+    v.options.ligatures = true;
+    let before = glyph_chars(&mut v);
+    assert!(before.iter().any(|c| *c as u32 >= 0xF0000));
+    // break the arrow: "a - > b"
+    v.editor.set_selections(SelectionSet::single(Selection::caret(3)));
+    v.handle(InputEvent::Text(" ".into()));
+    let after = glyph_chars(&mut v);
+    assert!(after.iter().all(|c| (*c as u32) < 0xF0000), "a space splits the run: {after:?}");
+}
