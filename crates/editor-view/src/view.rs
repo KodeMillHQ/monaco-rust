@@ -50,6 +50,12 @@ pub struct ViewOptions {
     pub folding: bool,
     pub indent_guides: bool,
     pub bracket_highlight: bool,
+    /// Colour brackets by nesting depth.
+    pub bracket_colors: bool,
+    /// Pin the headers of the scopes scrolled past at the top of the text.
+    pub sticky_scroll: bool,
+    /// A path/symbol bar above the text.
+    pub breadcrumbs: bool,
     pub word_highlight: bool,
     pub status_bar: bool,
     pub read_only: bool,
@@ -67,6 +73,9 @@ impl Default for ViewOptions {
             folding: true,
             indent_guides: true,
             bracket_highlight: true,
+            bracket_colors: true,
+            sticky_scroll: true,
+            breadcrumbs: false,
             word_highlight: true,
             status_bar: true,
             read_only: false,
@@ -121,6 +130,8 @@ enum Unit {
 pub struct Geometry {
     pub gutter: Rect,
     pub text: Rect,
+    /// The breadcrumb bar above the text, when shown.
+    pub crumbs: Option<Rect>,
     pub minimap: Option<Rect>,
     pub vbar: Rect,
     pub hbar: Option<Rect>,
@@ -152,6 +163,8 @@ pub struct EditorView {
     pub(crate) max_line_len: usize,
     /// Row layout while soft wrap is on (folds and wrapped lines together).
     pub(crate) wrap: Option<WrapMap>,
+    /// Bracket levels of the whole document (see `brackets`), for one buffer version.
+    pub(crate) bracket_cache: Option<(u64, Vec<(usize, u8)>)>,
     pub find: Option<FindWidget>,
     pub peek: Option<PeekBox>,
     /// What a confirmed input prompt is for.
@@ -206,6 +219,7 @@ impl EditorView {
             derived_version: None,
             max_line_len: 0,
             wrap: None,
+            bracket_cache: None,
             find: None,
             peek: None,
             input_for: None,
@@ -241,6 +255,8 @@ impl EditorView {
         self.lang = lang;
         self.highlighter = lang.map_or_else(Highlighter::plain, Highlighter::new);
         self.highlighter.reparse_full(self.editor.buffer());
+        self.bracket_cache = None;
+        self.derived_version = None;
         let mut cfg = self.editor.config.language.clone();
         match lang {
             Some(l) => {
@@ -253,6 +269,7 @@ impl EditorView {
             None => cfg = editor_core::LanguageConfig::default(),
         }
         self.editor.config.language = cfg;
+        self.refresh_derived();
     }
 
     /// Replace the whole document (a new file).
@@ -384,12 +401,14 @@ impl EditorView {
         let text_pad = (8.0 * s).round();
         let overflow_x = self.content_width(m.cell_width, text_pad) > text_right - gutter_w;
         let hbar_h = if overflow_x { (10.0 * s).round() } else { 0.0 };
-        let text = Rect::new(gutter_w, 0.0, (text_right - gutter_w).max(1.0), (body_h - hbar_h).max(1.0));
+        let crumb_h = if self.options.breadcrumbs { (m.line_height * 1.3).round() } else { 0.0 };
+        let text = Rect::new(gutter_w, crumb_h, (text_right - gutter_w).max(1.0), (body_h - hbar_h - crumb_h).max(1.0));
         Geometry {
-            gutter: Rect::new(0.0, 0.0, gutter_w, text.h),
+            gutter: Rect::new(0.0, crumb_h, gutter_w, text.h),
             text,
-            minimap: (minimap_w > 0.0).then(|| Rect::new(text_right, 0.0, minimap_w, body_h)),
-            vbar: Rect::new(self.width - vbar_w, 0.0, vbar_w, body_h),
+            crumbs: (crumb_h > 0.0).then(|| Rect::new(0.0, 0.0, self.width, crumb_h)),
+            minimap: (minimap_w > 0.0).then(|| Rect::new(text_right, crumb_h, minimap_w, (body_h - crumb_h).max(1.0))),
+            vbar: Rect::new(self.width - vbar_w, crumb_h, vbar_w, (body_h - crumb_h).max(1.0)),
             hbar: overflow_x.then(|| Rect::new(gutter_w, body_h - hbar_h, text.w, hbar_h)),
             status: (status_h > 0.0).then(|| Rect::new(0.0, body_h, self.width, status_h)),
             cell_w: m.cell_width,
@@ -552,6 +571,62 @@ impl EditorView {
         self.reveal_offset(head);
     }
 
+    // ---- scopes: sticky scroll and breadcrumbs ---------------------------------------
+
+    /// Header lines pinned at the top of the text for the current scroll.
+    pub fn sticky_lines(&self) -> Vec<usize> {
+        if !self.options.sticky_scroll || self.scroll_y <= 0.0 {
+            return Vec::new();
+        }
+        let g = self.geometry();
+        let (top_line, _) = self.row_line_seg((self.scroll_y / g.line_h).floor() as usize);
+        crate::scopes::sticky_chain(self.folds.ranges(), top_line, crate::scopes::MAX_STICKY)
+    }
+
+    /// The breadcrumb trail for the caret: file name, then the enclosing
+    /// symbols (from the language server) or scope headers (from indentation).
+    pub fn crumbs(&self) -> Vec<(String, Option<usize>)> {
+        let buf = self.editor.buffer();
+        let caret = self.editor.selections().primary().head;
+        let mut out = vec![(self.file_name.clone(), None)];
+        let inside: Vec<&ViewSymbol> = self.symbols.iter().filter(|s| s.start <= caret && caret <= s.end).collect();
+        if !inside.is_empty() {
+            // nested symbols, outermost first (a symbol inside another starts later and ends sooner)
+            let mut chain: Vec<&ViewSymbol> = Vec::new();
+            for s in inside {
+                if chain.last().is_none_or(|p| s.start >= p.start && s.end <= p.end) {
+                    chain.push(s);
+                }
+            }
+            out.extend(chain.into_iter().map(|s| (s.name.clone(), Some(s.start))));
+        } else {
+            let line = buf.offset_to_position(caret).line;
+            for l in crate::scopes::scope_chain(self.folds.ranges(), line) {
+                out.push((crate::scopes::header_label(&buf.line_text(l)), Some(buf.line_start(l))));
+            }
+        }
+        out
+    }
+
+    /// Rectangles of the breadcrumb items (with where each one jumps to).
+    pub fn crumb_rects(&self, g: &Geometry) -> Vec<(Rect, String, Option<usize>)> {
+        let Some(bar) = g.crumbs else { return Vec::new() };
+        let mut x = bar.x + (10.0 * self.scale).round();
+        let mut out = Vec::new();
+        for (i, (label, target)) in self.crumbs().into_iter().enumerate() {
+            if i > 0 {
+                x += 3.0 * g.cell_w; // " › "
+            }
+            let w = label.chars().count() as f32 * g.cell_w;
+            if x + w > bar.right() {
+                break;
+            }
+            out.push((Rect::new(x, bar.y, w, bar.h), label, target));
+            x += w;
+        }
+        out
+    }
+
     pub fn reveal_offset(&mut self, offset: usize) {
         let line = self.editor.buffer().offset_to_position(offset).line;
         if self.folds.reveal(line) {
@@ -563,8 +638,10 @@ impl EditorView {
         let (row, seg) = self.row_of_offset(offset);
         let row = row as f32;
         let (top, bottom) = (row * g.line_h, (row + 1.0) * g.line_h);
-        if top < self.scroll_y {
-            self.scroll_y = top;
+        let pinned = self.sticky_lines().len() as f32 * g.line_h;
+        if top < self.scroll_y + pinned {
+            // scrolling up shrinks the pinned area; allow for one more line of it
+            self.scroll_y = (top - pinned.max(g.line_h * self.sticky_lines().len().min(1) as f32)).max(0.0);
         } else if bottom > self.scroll_y + g.text.h {
             self.scroll_y = bottom - g.text.h;
         }
@@ -593,9 +670,10 @@ impl EditorView {
         }
         self.derived_version = Some(buf.version());
         let lines = buf.len_lines();
+        self.bracket_cache = self.options.bracket_colors.then(|| (buf.version(), crate::brackets::compute(buf, &self.highlighter)));
         if lines <= 200_000 {
             self.max_line_len = (0..lines).map(|l| buf.line_len(l)).max().unwrap_or(0);
-            let ranges = if self.options.folding { compute_folds(buf, self.editor.config.tab_size) } else { Vec::new() };
+            let ranges = if self.options.folding || self.options.sticky_scroll || self.options.breadcrumbs { compute_folds(buf, self.editor.config.tab_size) } else { Vec::new() };
             self.folds.set_ranges(ranges);
             let collapsed: Vec<usize> = self
                 .fold_anchors
@@ -650,6 +728,10 @@ impl EditorView {
                 }
                 for a in &mut self.fold_anchors {
                     *a = map_offset(&c.edits, *a, Assoc::Before);
+                }
+                if let Some(sc) = self.find.as_mut().and_then(|f| f.session.scope.as_mut()) {
+                    sc.start = map_offset(&c.edits, sc.start, Assoc::After);
+                    sc.end = map_offset(&c.edits, sc.end, Assoc::Before).max(sc.start);
                 }
             }
             self.hover = None;
@@ -1283,9 +1365,15 @@ impl EditorView {
             }
             None => {
                 let (q, opts) = self.find_memory.clone().unwrap_or((String::new(), FindOptions::default()));
-                let q = selected.unwrap_or(q);
+                // a selection spanning lines becomes the search scope instead of the query
+                let range = (sel.start(), sel.end());
+                let multi = !sel.is_empty() && buf.offset_to_position(range.0).line != buf.offset_to_position(range.1).line;
+                let q = if multi { q } else { selected.unwrap_or(q) };
                 let mut w = FindWidget::new(&q, replace);
                 w.session.set_options(opts);
+                if multi {
+                    w.session.set_scope(Some(range.0..range.1));
+                }
                 if replace && !q.is_empty() {
                     w.focus = FindFocus::Replace;
                 }
@@ -1356,6 +1444,17 @@ impl EditorView {
                 Key::Char('c') => f.toggle_case(),
                 Key::Char('w') => f.toggle_word(),
                 Key::Char('r') => f.toggle_regex(),
+                Key::Char('l') => {
+                    // find in selection: on takes the current selection, off lifts it
+                    if f.session.scope.is_some() {
+                        f.session.set_scope(None);
+                    } else {
+                        let s = self.editor.selections().primary();
+                        if !s.is_empty() {
+                            f.session.set_scope(Some(s.start()..s.end()));
+                        }
+                    }
+                }
                 _ => return false,
             }
             self.derived_version = None;
@@ -1443,7 +1542,7 @@ impl EditorView {
         let Some(f) = self.find.as_mut() else { return };
         f.session.refresh(self.editor.buffer());
         let Some(matcher) = f.session.matcher().cloned() else { return };
-        let edits = matcher.replace_edits(self.editor.buffer(), &f.replace.text(), None);
+        let edits = matcher.replace_edits(self.editor.buffer(), &f.replace.text(), f.session.scope.clone());
         if edits.is_empty() {
             return;
         }
@@ -1691,6 +1790,20 @@ impl EditorView {
             }
             return;
         }
+        if let Some(bar) = g.crumbs.filter(|b| b.contains(x, y)) {
+            let _ = bar;
+            if let Some((_, _, Some(off))) = self.crumb_rects(&g).into_iter().find(|(r, _, _)| x >= r.x && x < r.right()) {
+                self.jump_to(off);
+            }
+            return;
+        }
+        let pinned = self.sticky_lines();
+        if !pinned.is_empty() && y >= g.text.y && y < g.text.y + pinned.len() as f32 * g.line_h && x < g.vbar.x && !g.gutter.contains(x, y) {
+            let line = pinned[((y - g.text.y) / g.line_h) as usize];
+            let off = self.editor.buffer().line_start(line);
+            self.jump_to(off);
+            return;
+        }
         // scrollbars and minimap
         if g.vbar.contains(x, y) {
             let (_, thumb) = self.vbar_metrics();
@@ -1804,6 +1917,8 @@ impl EditorView {
             self.focus = Focus::Find;
             if r.close.contains(x, y) {
                 self.close_find();
+            } else if r.in_selection.contains(x, y) {
+                self.find_key(Key::Char('l'), Mods::ALT);
             } else if r.case.contains(x, y) {
                 self.find_key(Key::Char('c'), Mods::ALT);
             } else if r.word.contains(x, y) {

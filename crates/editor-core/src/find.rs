@@ -200,6 +200,8 @@ pub struct FindSession {
     matcher: Option<Matcher>,
     error: Option<String>,
     matches: Vec<Range<usize>>,
+    /// Only matches inside this range count ("find in selection").
+    pub scope: Option<Range<usize>>,
     /// Buffer version the matches were computed for.
     version: Option<u64>,
 }
@@ -210,6 +212,12 @@ pub const MAX_MATCHES: usize = 20_000;
 impl FindSession {
     pub fn set_query(&mut self, q: &str) {
         self.query = q.to_string();
+        self.version = None;
+    }
+
+    /// Restrict matching to `scope` (or lift the restriction).
+    pub fn set_scope(&mut self, scope: Option<Range<usize>>) {
+        self.scope = scope;
         self.version = None;
     }
 
@@ -227,6 +235,9 @@ impl FindSession {
         match Matcher::new(&self.query, self.options) {
             Ok(m) => {
                 self.matches = m.find_all(buf, MAX_MATCHES);
+                if let Some(s) = &self.scope {
+                    self.matches.retain(|r| r.start >= s.start && r.end <= s.end);
+                }
                 self.matcher = Some(m);
                 self.error = None;
             }

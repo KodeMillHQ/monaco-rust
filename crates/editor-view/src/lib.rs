@@ -1,12 +1,14 @@
 //! Editor widget: display list, glyphs, software rasterizer, theme, folding
 //! and (in later modules) the editor view itself.
 
+pub mod brackets;
 pub mod diffview;
 pub mod fold;
 pub mod frame;
 pub mod glyphs;
 pub mod input;
 pub mod raster;
+pub mod scopes;
 pub mod paint;
 pub mod tabs;
 pub mod theme;

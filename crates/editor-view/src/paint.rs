@@ -122,6 +122,7 @@ pub struct FindRects {
     pub toggle_replace: Rect,
     pub find_input: Rect,
     pub replace_input: Rect,
+    pub in_selection: Rect,
     pub case: Rect,
     pub word: Rect,
     pub regex: Rect,
@@ -155,7 +156,7 @@ impl EditorView {
         let w = (g.text.w - 20.0 * s).min((48.0 * cw).round()).max(200.0);
         let x = g.text.right() - w - (8.0 * s).round();
         let h = pad * 2.0 + row_h * if f.show_replace { 2.0 } else { 1.0 } + if f.show_replace { gap } else { 0.0 };
-        let widget = Rect::new(x, 0.0, w, h);
+        let widget = Rect::new(x, g.text.y, w, h);
         let bw = (cw * 2.4).round();
         let y1 = widget.y + pad;
         let y2 = y1 + row_h + gap;
@@ -174,6 +175,8 @@ impl EditorView {
         cur -= bw;
         let case = Rect::new(cur - bw, y1, bw, row_h);
         cur -= bw;
+        let in_selection = Rect::new(cur - bw, y1, bw, row_h);
+        cur -= bw;
         let arrow_w = (cw * 2.0).round();
         let toggle_replace = Rect::new(widget.x + pad, y1, arrow_w, if f.show_replace { row_h * 2.0 + gap } else { row_h });
         let in_x = widget.x + pad + arrow_w + gap;
@@ -181,7 +184,7 @@ impl EditorView {
         let replace_all = Rect::new(widget.right() - pad - bw, y2, bw, row_h);
         let replace_one = Rect::new(replace_all.x - bw, y2, bw, row_h);
         let replace_input = Rect::new(in_x, y2, (replace_one.x - gap - in_x).max(40.0), row_h);
-        Some(FindRects { widget, toggle_replace, find_input, replace_input, case, word, regex, status, prev, next, close, replace_one, replace_all })
+        Some(FindRects { widget, toggle_replace, find_input, replace_input, in_selection, case, word, regex, status, prev, next, close, replace_one, replace_all })
     }
 
     pub(crate) fn picker_rects(&self) -> Option<PickerRects> {
@@ -253,6 +256,8 @@ impl EditorView {
         lap("gutter");
         self.paint_minimap(&mut cv, &g);
         lap("minimap");
+        self.paint_sticky(&mut cv, &g);
+        self.paint_crumbs(&mut cv, &g);
         self.paint_scrollbars(&mut cv, &g);
         lap("scrollbars");
         self.paint_status(&mut cv, &g);
@@ -461,6 +466,15 @@ impl EditorView {
             }
         }
 
+        // bracket colours of the visible rows
+        let brackets: std::collections::HashMap<usize, u8> = match &self.bracket_cache {
+            Some((v, items)) if *v == buf.version() => {
+                let from = items.partition_point(|&(o, _)| o < first_off);
+                items[from..].iter().take_while(|&&(o, _)| o <= last_off).copied().collect()
+            }
+            _ => Default::default(),
+        };
+
         // text
         let mut li = 0usize;
         let mut prev_line = vis[0].line;
@@ -482,10 +496,13 @@ impl EditorView {
                     break;
                 }
                 if x + w as f32 * cw >= g.text.x && !ch.is_whitespace() && w > 0 {
-                    let color = match spans[li].get(si) {
+                    let mut color = match spans[li].get(si) {
                         Some(sp) if sp.start_col <= col => th.token_color(sp.kind),
                         _ => th.foreground,
                     };
+                    if let Some(&lv) = brackets.get(&(buf.line_start(r.line) + col)) {
+                        color = if lv == crate::brackets::UNMATCHED { th.bracket_unmatched } else { th.bracket_colors[lv as usize % 3] };
+                    }
                     cv.glyph(x, r.y, ch, color);
                 }
                 vis_col += w;
@@ -679,6 +696,80 @@ impl EditorView {
         }
     }
 
+    /// Scope headers pinned over the first rows of the text.
+    fn paint_sticky(&self, cv: &mut Canvas, g: &Geometry) {
+        let lines = self.sticky_lines();
+        if lines.is_empty() {
+            return;
+        }
+        let th = &self.theme;
+        let buf = self.editor.buffer();
+        let tab = self.editor.config.tab_size;
+        let h = lines.len() as f32 * g.line_h;
+        let spans = self.spans_for(&lines);
+        // gutter part: background and line numbers
+        cv.layer(Some(g.gutter));
+        cv.rect(Rect::new(g.gutter.x, g.text.y, g.gutter.w, h), th.gutter_bg);
+        for (i, &line) in lines.iter().enumerate() {
+            if self.options.line_numbers {
+                let s = (line + 1).to_string();
+                cv.text(g.num_x + g.num_w - s.len() as f32 * g.cell_w, g.text.y + i as f32 * g.line_h, &s, th.line_number);
+            }
+        }
+        // text part
+        cv.layer(Some(g.text));
+        cv.rect(Rect::new(g.text.x, g.text.y, g.text.w, h), th.background);
+        let x0 = g.text.x + g.text_pad - self.scroll_x;
+        for (i, &line) in lines.iter().enumerate() {
+            let y = g.text.y + i as f32 * g.line_h;
+            let mut vis = 0usize;
+            let mut si = 0;
+            for (col, ch) in buf.line_text(line).chars().enumerate() {
+                while si < spans[i].len() && spans[i][si].end_col <= col {
+                    si += 1;
+                }
+                let w = if ch == '\t' { tab - vis % tab } else { ch.width().unwrap_or(0) };
+                let x = x0 + vis as f32 * g.cell_w;
+                if x > g.text.right() {
+                    break;
+                }
+                if !ch.is_whitespace() && w > 0 && x + g.cell_w >= g.text.x {
+                    let color = match spans[i].get(si) {
+                        Some(sp) if sp.start_col <= col => th.token_color(sp.kind),
+                        _ => th.foreground,
+                    };
+                    cv.glyph(x, y, ch, color);
+                }
+                vis += w;
+            }
+        }
+        // a soft edge under the pinned block
+        let edge = Rect::new(g.gutter.x, g.text.y + h, g.gutter.w + g.text.w, (2.0 * self.scale).round().max(1.0));
+        cv.layer(None);
+        cv.rect(edge, Color::rgba(0, 0, 0, if th.dark { 110 } else { 45 }));
+    }
+
+    /// The breadcrumb bar.
+    fn paint_crumbs(&self, cv: &mut Canvas, g: &Geometry) {
+        let Some(bar) = g.crumbs else { return };
+        let th = &self.theme;
+        cv.layer(Some(bar));
+        cv.rect(bar, th.background);
+        cv.rect(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), th.widget_border);
+        let items = self.crumb_rects(g);
+        let n = items.len();
+        let y = bar.y + (bar.h - g.line_h) / 2.0;
+        let m = self.mouse.unwrap_or((-1.0, -1.0));
+        for (i, (r, label, target)) in items.iter().enumerate() {
+            if i > 0 {
+                cv.text(r.x - 2.5 * g.cell_w, y, "›", th.widget_dim);
+            }
+            let hover = target.is_some() && r.contains(m.0, m.1);
+            let color = if hover || i + 1 == n { th.widget_fg } else { th.widget_dim };
+            cv.text(r.x, y, label, color);
+        }
+    }
+
     fn paint_scrollbars(&self, cv: &mut Canvas, g: &Geometry) {
         let th = &self.theme;
         cv.layer(None);
@@ -795,6 +886,7 @@ impl EditorView {
         self.button(cv, g, r.toggle_replace, arrow, false, h(r.toggle_replace));
         let right_pad = 0.0;
         self.paint_field(cv, g, r.find_input, &f.find, self.focus == Focus::Find && f.focus == FindFocus::Find, "Find", right_pad);
+        self.button(cv, g, r.in_selection, "≡", f.session.scope.is_some(), h(r.in_selection));
         self.button(cv, g, r.case, "Aa", o.case_sensitive, h(r.case));
         self.button(cv, g, r.word, "ab", o.whole_word, h(r.word));
         self.button(cv, g, r.regex, ".*", o.regex, h(r.regex));
