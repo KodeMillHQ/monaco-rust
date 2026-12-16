@@ -8,43 +8,43 @@ use editor_syntax::Span;
 use unicode_width::UnicodeWidthChar;
 
 /// Collects draw items into layers.
-struct Canvas {
+pub(crate) struct Canvas {
     layers: Vec<Layer>,
     cur: Layer,
     cell_w: f32,
 }
 
 impl Canvas {
-    fn new(cell_w: f32) -> Self {
+    pub(crate) fn new(cell_w: f32) -> Self {
         Self { layers: Vec::new(), cur: Layer::default(), cell_w }
     }
 
-    fn layer(&mut self, clip: Option<Rect>) {
+    pub(crate) fn layer(&mut self, clip: Option<Rect>) {
         let old = std::mem::replace(&mut self.cur, Layer { clip, items: Vec::new() });
         if !old.items.is_empty() {
             self.layers.push(old);
         }
     }
 
-    fn rect(&mut self, r: Rect, color: Color) {
+    pub(crate) fn rect(&mut self, r: Rect, color: Color) {
         if r.w > 0.0 && r.h > 0.0 && color.a > 0 {
             self.cur.items.push(Item::Rect { rect: r, color });
         }
     }
 
-    fn border(&mut self, r: Rect, t: f32, color: Color) {
+    pub(crate) fn border(&mut self, r: Rect, t: f32, color: Color) {
         self.rect(Rect::new(r.x, r.y, r.w, t), color);
         self.rect(Rect::new(r.x, r.bottom() - t, r.w, t), color);
         self.rect(Rect::new(r.x, r.y + t, t, r.h - 2.0 * t), color);
         self.rect(Rect::new(r.right() - t, r.y + t, t, r.h - 2.0 * t), color);
     }
 
-    fn glyph(&mut self, x: f32, y: f32, ch: char, color: Color) {
+    pub(crate) fn glyph(&mut self, x: f32, y: f32, ch: char, color: Color) {
         self.cur.items.push(Item::Glyph { x, y, ch, style: GlyphStyle::default(), color });
     }
 
     /// Draw plain UI text; returns the x after the last char.
-    fn text(&mut self, x: f32, y: f32, s: &str, color: Color) -> f32 {
+    pub(crate) fn text(&mut self, x: f32, y: f32, s: &str, color: Color) -> f32 {
         let mut x = x;
         for ch in s.chars() {
             let w = ch.width().unwrap_or(0);
@@ -56,7 +56,7 @@ impl Canvas {
         x
     }
 
-    fn finish(mut self) -> Vec<Layer> {
+    pub(crate) fn finish(mut self) -> Vec<Layer> {
         if !self.cur.items.is_empty() {
             self.layers.push(self.cur);
         }
@@ -64,12 +64,29 @@ impl Canvas {
     }
 }
 
-fn text_cells(s: &str) -> usize {
+/// Highlight spans for arbitrary (ascending) lines, fetched in contiguous runs.
+pub(crate) fn spans_runs(h: &editor_syntax::Highlighter, buf: &editor_core::Buffer, lines: &[usize]) -> Vec<Vec<Span>> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let mut j = i;
+        while j + 1 < lines.len() && lines[j + 1] == lines[j] + 1 {
+            j += 1;
+        }
+        let mut v = h.spans_for_lines(buf, lines[i], lines[j] + 1);
+        v.resize(j - i + 1, Vec::new());
+        out.extend(v);
+        i = j + 1;
+    }
+    out
+}
+
+pub(crate) fn text_cells(s: &str) -> usize {
     s.chars().map(|c| c.width().unwrap_or(0)).sum()
 }
 
 /// Cut `s` to at most `max` cells, ending with `…` when it was cut.
-fn fit(s: &str, max: usize) -> String {
+pub(crate) fn fit(s: &str, max: usize) -> String {
     if text_cells(s) <= max {
         return s.to_string();
     }
@@ -248,20 +265,7 @@ impl EditorView {
 
     /// Highlight spans for the given lines, fetched in contiguous runs.
     fn spans_for(&self, lines: &[usize]) -> Vec<Vec<Span>> {
-        let buf = self.editor.buffer();
-        let mut out = Vec::with_capacity(lines.len());
-        let mut i = 0;
-        while i < lines.len() {
-            let mut j = i;
-            while j + 1 < lines.len() && lines[j + 1] == lines[j] + 1 {
-                j += 1;
-            }
-            let mut v = self.highlighter.spans_for_lines(buf, lines[i], lines[j] + 1);
-            v.resize(j - i + 1, Vec::new());
-            out.extend(v);
-            i = j + 1;
-        }
-        out
+        spans_runs(&self.highlighter, self.editor.buffer(), lines)
     }
 
     fn vis_x(&self, g: &Geometry, line: usize, col: usize) -> f32 {

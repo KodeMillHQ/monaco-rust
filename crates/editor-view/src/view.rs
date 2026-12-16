@@ -275,7 +275,7 @@ impl EditorView {
         let gutter_w = margin + num_w + fold_w + pad;
         let text_right = self.width - vbar_w - minimap_w;
         let text_pad = (8.0 * s).round();
-        let overflow_x = self.content_width(&m_cell(m.cell_width), text_pad) > text_right - gutter_w;
+        let overflow_x = self.content_width(m.cell_width, text_pad) > text_right - gutter_w;
         let hbar_h = if overflow_x { (10.0 * s).round() } else { 0.0 };
         let text = Rect::new(gutter_w, 0.0, (text_right - gutter_w).max(1.0), (body_h - hbar_h).max(1.0));
         Geometry {
@@ -294,8 +294,8 @@ impl EditorView {
         }
     }
 
-    fn content_width(&self, c: &CellW, pad: f32) -> f32 {
-        (self.max_line_len as f32 + 4.0) * c.0 + pad
+    fn content_width(&self, cell_w: f32, pad: f32) -> f32 {
+        (self.max_line_len as f32 + 4.0) * cell_w + pad
     }
 
     pub fn total_rows(&self) -> usize {
@@ -309,7 +309,7 @@ impl EditorView {
     }
 
     pub(crate) fn max_scroll_x(&self, g: &Geometry) -> f32 {
-        (self.content_width(&m_cell(g.cell_w), g.text_pad) - g.text.w).max(0.0)
+        (self.content_width(g.cell_w, g.text_pad) - g.text.w).max(0.0)
     }
 
     pub fn clamp_scroll(&mut self) {
@@ -1518,11 +1518,4 @@ impl EditorView {
     pub fn select_motion(&mut self, m: Motion) {
         self.run_action(Action::Edit(Command::Move { motion: m, select: false }));
     }
-}
-
-/// Cell width carried around while computing content width.
-struct CellW(f32);
-
-fn m_cell(w: f32) -> CellW {
-    CellW(w)
 }

@@ -1,6 +1,7 @@
 //! Editor widget: display list, glyphs, software rasterizer, theme, folding
 //! and (in later modules) the editor view itself.
 
+pub mod diffview;
 pub mod fold;
 pub mod frame;
 pub mod glyphs;
@@ -17,3 +18,4 @@ pub use theme::Theme;
 pub use input::{Action, InputEvent, Key, Mods, MouseButton};
 pub use view::{EditorView, Geometry, LanguageFeatures, ViewEvent, ViewOptions};
 pub use widgets::{CompletionEntry, PickerData, PickerItem, Severity, SignatureInfoView, ViewDiagnostic};
+pub use diffview::{DiffMode, DiffView};
