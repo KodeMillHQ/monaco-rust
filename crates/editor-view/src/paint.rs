@@ -950,7 +950,7 @@ impl EditorView {
         let Some(r) = g.status else { return };
         let th = &self.theme;
         cv.layer(Some(r));
-        cv.rect(r, th.status_bg);
+        cv.rect(r, self.status_tint.unwrap_or(th.status_bg));
         let y = r.y + (r.h - g.line_h) / 2.0;
         let pad = (10.0 * self.scale).round();
         let mut x = r.x + pad;

@@ -237,6 +237,9 @@ pub struct EditorView {
     pub file_name: String,
     /// Text the host wants in the status bar, after the problem counts (a folder, a branch, a server state).
     pub status_note: String,
+    /// A colour for the whole status bar instead of the theme's, so a host can make a state (a production target, say) hard to
+    /// miss. `None` is the theme's colour.
+    pub status_tint: Option<crate::frame::Color>,
     drag: Drag,
     drag_base: Option<SelectionSet>,
     /// Ctrl held during a text drag: copy instead of move.
@@ -304,6 +307,7 @@ impl EditorView {
             features: LanguageFeatures::default(),
             file_name: "untitled".into(),
             status_note: String::new(),
+            status_tint: None,
             drag: Drag::None,
             drag_base: None,
             drag_copy: false,

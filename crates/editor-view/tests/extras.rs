@@ -1039,3 +1039,29 @@ fn the_host_can_draw_change_bars_in_the_gutter() {
     v.set_line_marks(Vec::new());
     assert!(bar_color(&mut v, th.mark_added).is_empty());
 }
+
+#[test]
+fn a_host_can_tint_the_whole_status_bar_and_the_theme_colour_returns_with_none() {
+    let mut v = view("fn main() {}\n");
+    let status = |v: &mut EditorView| v.geometry().status.unwrap();
+    let bar_colour = |v: &mut EditorView| -> Option<editor_view::Color> {
+        let r = status(v);
+        let f = v.paint();
+        // the status bar's own background: the rect that covers the whole bar
+        f.layers.iter().flat_map(|l| &l.items).find_map(|i| match i {
+            editor_view::Item::Rect { rect, color } if (rect.x - r.x).abs() < 0.5 && (rect.y - r.y).abs() < 0.5 && (rect.w - r.w).abs() < 0.5 && (rect.h - r.h).abs() < 0.5 => Some(*color),
+            _ => None,
+        })
+    };
+    let theme = v.theme.status_bg;
+    assert_eq!(bar_colour(&mut v), Some(theme), "no tint: the theme's colour");
+    let red = editor_view::Color::hex(0xb3261e);
+    v.status_tint = Some(red);
+    assert_eq!(bar_colour(&mut v), Some(red));
+    // the text stays drawn on it
+    let f = v.paint();
+    let r = status(&mut v);
+    assert!(f.layers.iter().flat_map(|l| &l.items).any(|i| matches!(i, editor_view::Item::Glyph { y, ch: 'U', .. } if *y >= r.y && *y < r.bottom())), "the items are still drawn");
+    v.status_tint = None;
+    assert_eq!(bar_colour(&mut v), Some(theme));
+}
