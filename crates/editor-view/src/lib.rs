@@ -28,3 +28,4 @@ pub use snippet::Snippet;
 pub use widgets::{CompletionEntry, ContextMenu, MenuCmd, MenuItem, PeekData, PickerData, PickerItem, Severity, SignatureInfoView, ViewDiagnostic, ViewSymbol};
 pub use diffview::{DiffMode, DiffView};
 pub use tabs::{TabBar, TabHit, TabInfo};
+pub use paint::{Canvas, fit, text_cells};

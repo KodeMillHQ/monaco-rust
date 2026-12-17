@@ -7,44 +7,46 @@ use crate::widgets::{FindFocus, PickerMode, Severity, TextField};
 use editor_syntax::Span;
 use unicode_width::UnicodeWidthChar;
 
-/// Collects draw items into layers.
-pub(crate) struct Canvas {
+/// Collects draw items into layers. Hosts use it to paint their own panels
+/// (explorer, terminal, status line) in the same display list as the editor.
+pub struct Canvas {
     layers: Vec<Layer>,
     cur: Layer,
     cell_w: f32,
 }
 
 impl Canvas {
-    pub(crate) fn new(cell_w: f32) -> Self {
+    /// `cell_w` is the advance of one character cell (`GlyphCache::metrics().cell_width`).
+    pub fn new(cell_w: f32) -> Self {
         Self { layers: Vec::new(), cur: Layer::default(), cell_w }
     }
 
-    pub(crate) fn layer(&mut self, clip: Option<Rect>) {
+    pub fn layer(&mut self, clip: Option<Rect>) {
         let old = std::mem::replace(&mut self.cur, Layer { clip, items: Vec::new() });
         if !old.items.is_empty() {
             self.layers.push(old);
         }
     }
 
-    pub(crate) fn rect(&mut self, r: Rect, color: Color) {
+    pub fn rect(&mut self, r: Rect, color: Color) {
         if r.w > 0.0 && r.h > 0.0 && color.a > 0 {
             self.cur.items.push(Item::Rect { rect: r, color });
         }
     }
 
-    pub(crate) fn border(&mut self, r: Rect, t: f32, color: Color) {
+    pub fn border(&mut self, r: Rect, t: f32, color: Color) {
         self.rect(Rect::new(r.x, r.y, r.w, t), color);
         self.rect(Rect::new(r.x, r.bottom() - t, r.w, t), color);
         self.rect(Rect::new(r.x, r.y + t, t, r.h - 2.0 * t), color);
         self.rect(Rect::new(r.right() - t, r.y + t, t, r.h - 2.0 * t), color);
     }
 
-    pub(crate) fn glyph(&mut self, x: f32, y: f32, ch: char, color: Color) {
+    pub fn glyph(&mut self, x: f32, y: f32, ch: char, color: Color) {
         self.cur.items.push(Item::Glyph { x, y, ch, style: GlyphStyle::default(), color });
     }
 
     /// Draw plain UI text; returns the x after the last char.
-    pub(crate) fn text(&mut self, x: f32, y: f32, s: &str, color: Color) -> f32 {
+    pub fn text(&mut self, x: f32, y: f32, s: &str, color: Color) -> f32 {
         let mut x = x;
         for ch in s.chars() {
             let w = ch.width().unwrap_or(0);
@@ -56,7 +58,7 @@ impl Canvas {
         x
     }
 
-    pub(crate) fn finish(mut self) -> Vec<Layer> {
+    pub fn finish(mut self) -> Vec<Layer> {
         if !self.cur.items.is_empty() {
             self.layers.push(self.cur);
         }
@@ -81,12 +83,12 @@ pub(crate) fn spans_runs(h: &editor_syntax::Highlighter, buf: &editor_core::Buff
     out
 }
 
-pub(crate) fn text_cells(s: &str) -> usize {
+pub fn text_cells(s: &str) -> usize {
     s.chars().map(|c| c.width().unwrap_or(0)).sum()
 }
 
 /// Cut `s` to at most `max` cells, ending with `…` when it was cut.
-pub(crate) fn fit(s: &str, max: usize) -> String {
+pub fn fit(s: &str, max: usize) -> String {
     if text_cells(s) <= max {
         return s.to_string();
     }
