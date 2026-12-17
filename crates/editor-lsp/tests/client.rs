@@ -922,12 +922,48 @@ fn real_pyright_from_the_tools_folder() {
     real_server("python", "real-py", &[("main.py", "import os\nx: int = \"text\"\nos.getc\n")], "main.py", (2, 7), "getcwd");
 }
 
+#[test]
+#[ignore = "uses the real servers in the tools folder"]
+fn real_typescript_server_from_the_tools_folder() {
+    real_server(
+        "typescript",
+        "real-ts",
+        &[("tsconfig.json", "{\"compilerOptions\":{\"strict\":true}}"), ("main.ts", "const n: number = \"text\";\nconst list: number[] = [1];\nlist.pu\n")],
+        "main.ts",
+        (2, 7),
+        "push",
+    );
+}
+
+#[test]
+#[ignore = "uses the real servers in the tools folder"]
+fn real_javascript_through_the_typescript_server() {
+    real_server("javascript", "real-js", &[("main.js", "const text = 'abc';\ntext.toUpperC\nlet a = ;\n")], "main.js", (1, 12), "toUpperCase");
+}
+
+#[test]
+#[ignore = "uses the real servers in the tools folder"]
+fn real_json_server_from_the_tools_folder() {
+    // JSON completes values from a schema; this one is a local file next to the document
+    real_server(
+        "json",
+        "real-json",
+        &[
+            ("schema.json", "{\"type\":\"object\",\"properties\":{\"mode\":{\"enum\":[\"fast\",\"slow\"]}}}"),
+            ("data.json", "{\n  \"$schema\": \"./schema.json\",\n  \"mode\": \n}\n"),
+        ],
+        "data.json",
+        (2, 10),
+        "\"fast\"",
+    );
+}
+
 /// Every server the tools folder offers must start and finish the handshake.
 #[test]
 #[ignore = "uses the real servers in the tools folder"]
 fn every_server_in_the_tools_folder_reaches_ready() {
     let mut report = Vec::new();
-    for lang in ["rust", "go", "python", "shellscript", "yaml", "dockerfile", "csharp", "terraform", "dart", "kotlin", "java"] {
+    for lang in ["rust", "go", "python", "typescript", "json", "shellscript", "yaml", "dockerfile", "csharp", "terraform", "dart", "kotlin", "java"] {
         let root = scratch(&format!("ready-{lang}"));
         let t = match server_for_language(lang, &root) {
             Ok(t) => t,

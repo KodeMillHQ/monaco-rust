@@ -45,12 +45,12 @@ elsewhere, and `PATH` is never searched for servers. Which server runs for which
 | YAML, Dockerfile | `yaml-language-server`, `docker-langserver` |
 | C#, Terraform, Dart | `csharp-ls`, `terraform-ls`, `dart language-server` |
 | Java, Kotlin | `jdtls`, `kotlin-language-server` (with the Java runtimes in the folder) |
-| JavaScript, TypeScript | `typescript-language-server` in `servers/typescript` (with `typescript` beside it) |
-| JSON | `vscode-json-language-server` in `servers/json` |
+| JavaScript, TypeScript | `typescript-language-server` in `servers/typescript`, with TypeScript 5.x beside it (7.x has no `tsserver`, which the server needs) |
+| JSON | `vscode-json-language-server` from `vscode-langservers-extracted` in `servers/json` |
 
-The Node-based servers need `node` on `PATH`; the folder does not ship one. A server that is not in the
-folder (today the JavaScript/TypeScript and JSON ones, and anything for C, CSS, HTML, TOML) is reported
-in the window title, and the editor falls back to the built-in suggestions. On Linux and macOS only; the
+The Node-based servers need `node` on `PATH`; the folder does not ship one. A language whose server is not
+in the folder (today C, CSS, HTML and TOML) is reported in the window title, and the editor falls back to
+the built-in suggestions. JSON completes values only from a schema (`"$schema"`). On Linux and macOS only; the
 path is built from `$HOME`.
 
 Syntax colours (tree-sitter) cover 19 languages: Rust, Go, Python, C, Java, Kotlin, C#, Dart,

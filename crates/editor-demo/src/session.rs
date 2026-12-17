@@ -936,10 +936,13 @@ mod tests {
             }
         }
         // (file, other files, text, typed at the end, expected completion, expected title word)
-        let cases: [(&str, &[(&str, &str)], &str, &str, Option<&str>, &str); 3] = [
+        let cases: [(&str, &[(&str, &str)], &str, &str, Option<&str>, &str); 6] = [
             ("main.py", &[], "import os\nx: int = \"text\"\n", "os.", Some("getcwd"), "python ready"),
             ("main.go", &[("go.mod", "module smoke\n\ngo 1.21\n")], "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tvar n int = \"text\"\n\t", "fmt.", Some("Println"), "go ready"),
-            // no syntax colouring for YAML, but it still gets its server
+            ("main.ts", &[("tsconfig.json", "{\"compilerOptions\":{\"strict\":true}}")], "const n: number = \"text\";\nconst list: number[] = [1];\n", "list.", Some("push"), "typescript ready"),
+            ("main.js", &[], "const s = 'abc';\nlet a = ;\n", "s.", Some("toUpperCase"), "javascript ready"),
+            ("data.json", &[], "{\n  \"a\": \n}\n", "", None, "json ready"),
+            // YAML
             ("config.yml", &[], "key: [1, 2\nother: {\n", "", None, "yaml ready"),
         ];
         for (name, extra, text, typed, want, ready) in cases {
