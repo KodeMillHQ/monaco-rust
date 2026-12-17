@@ -25,6 +25,7 @@ fn spec(root: &Path, flags: &[&str]) -> ServerSpec {
     ServerSpec {
         command: "python3".into(),
         args,
+        env: vec![],
         root: root.to_path_buf(),
     }
 }
@@ -803,6 +804,7 @@ fn spawn_errors() {
     let missing_exe = LspClient::spawn(ServerSpec {
         command: "no-such-language-server-xyz".into(),
         args: vec![],
+        env: vec![],
         root: root.clone(),
     });
     assert!(matches!(missing_exe, Err(LspError::Spawn { .. })));
@@ -821,39 +823,142 @@ fn poll_is_non_blocking() {
 }
 
 #[test]
-fn server_for_language_unknown_and_known() {
-    assert!(server_for_language("no-such-language").is_none());
-    // Whatever it returns for `rust` must really be on PATH.
-    if let Some(t) = server_for_language("rust") {
-        assert_eq!(t.command, "rust-analyzer");
-        assert!(which("rust-analyzer").is_some());
+fn server_lookup_uses_the_tools_folder_only() {
+    let root = scratch("lookup");
+    // a language the folder has no server for
+    assert!(matches!(server_for_language("no-such-language", &root), Err(editor_lsp::ToolsError::NoServerFor(_))));
+    assert!(matches!(server_for_language("typescript", &root), Err(editor_lsp::ToolsError::NoServerFor(_))));
+    // whatever resolves points into the fixed folder, never at a bare name for PATH
+    if let Ok(t) = server_for_language("rust", &root) {
+        let tools = editor_lsp::tools_dir().unwrap();
+        assert!(Path::new(&t.command).starts_with(&tools), "{}", t.command);
     }
 }
 
-/// Needs `rust-analyzer` on PATH; run with `cargo test -- --ignored`.
-#[test]
-#[ignore = "requires rust-analyzer on PATH"]
-fn real_rust_analyzer_smoke() {
-    let Some(t) = server_for_language("rust") else {
-        eprintln!("rust-analyzer not found; skipping");
-        return;
+/// Drives a real server from the tools folder: it must come up, report
+/// diagnostics for the broken document and offer `want` at `pos` (labels may
+/// carry a signature, e.g. `push_item()`). These need
+/// the folder to exist on this machine, so they only run with `--ignored`.
+fn real_server(lang: &str, name: &str, files: &[(&str, &str)], doc: &str, pos: Position, want: &str) {
+    let root = scratch(name);
+    for (rel, text) in files {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    let t = match server_for_language(lang, &root) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("skipping {lang}: {e}");
+            return;
+        }
     };
-    let root = scratch("ra");
-    std::fs::create_dir_all(root.join("src")).unwrap();
-    std::fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"ra-smoke\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .unwrap();
-    let src = "fn main() {\n    let x: i32 = \"😀\";\n}\n";
-    std::fs::write(root.join("src/main.rs"), src).unwrap();
-    let c = LspClient::spawn(t.with_root(root.clone())).unwrap();
-    wait_ready(&c);
-    let uri = doc_uri(&root, "src/main.rs");
-    c.did_open(&uri, "rust", src).unwrap();
-    let id = c.hover(&uri, (0, 4));
-    wait_for(&c, "Hover", |e| {
-        matches!(e, LspEvent::Hover { id: i, .. } if *i == id).then_some(())
-    });
+    let src = std::fs::read_to_string(root.join(doc)).unwrap();
+    let c = LspClient::spawn(t.with_root(root.clone())).expect("spawn the real server");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut ready = false;
+    let mut opened = false;
+    let uri = doc_uri(&root, doc);
+    let (mut diag, mut found, mut pending, mut asked) = (Vec::new(), None::<Vec<String>>, None, Instant::now() - Duration::from_secs(60));
+    while Instant::now() < deadline && !(ready && !diag.is_empty() && found.as_ref().is_some_and(|f| f.iter().any(|l| l.starts_with(want)))) {
+        if ready && !opened {
+            c.did_open(&uri, lang, &src).unwrap();
+            opened = true;
+        }
+        if opened && pending.is_none() && asked.elapsed() > Duration::from_secs(3) {
+            pending = Some(c.completion(&uri, pos));
+            asked = Instant::now();
+        }
+        match c.recv_timeout(Duration::from_millis(500)) {
+            Some(LspEvent::Ready) => ready = true,
+            Some(LspEvent::Diagnostics { uri: u, items, .. }) if u == uri && !items.is_empty() => diag = items,
+            Some(LspEvent::Completion { id, items }) if Some(id) == pending => {
+                found = Some(items.into_iter().map(|i| i.label).collect());
+                pending = None;
+            }
+            _ => {}
+        }
+    }
+    let labels = found.unwrap_or_default();
+    eprintln!("{lang}: {} diagnostics (first: {:?}), {} completions", diag.len(), diag.first().map(|d| &d.message), labels.len());
+    assert!(ready, "{lang} never became ready");
+    assert!(!diag.is_empty(), "{lang} reported no diagnostics for the broken file");
+    assert!(labels.iter().any(|l| l.starts_with(want)), "{lang}: {want} not offered; got {:?}", &labels[..labels.len().min(15)]);
     c.shutdown();
+}
+
+#[test]
+#[ignore = "uses the real servers in the tools folder"]
+fn real_rust_analyzer_from_the_tools_folder() {
+    real_server(
+        "rust",
+        "real-rust",
+        &[
+            ("Cargo.toml", "[package]\nname = \"ra-smoke\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n"),
+            ("src/main.rs", "struct Bag;\nimpl Bag {\n    fn push_item(&self) {}\n}\nfn main() {\n    let x: i32 = \"text\";\n    let v = Bag;\n    v.\n}\n"),
+        ],
+        "src/main.rs",
+        (7, 6),
+        "push_item",
+    );
+}
+
+#[test]
+#[ignore = "uses the real servers in the tools folder"]
+fn real_gopls_from_the_tools_folder() {
+    real_server(
+        "go",
+        "real-go",
+        &[("go.mod", "module smoke\n\ngo 1.21\n"), ("main.go", "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tvar n int = \"text\"\n\tfmt.\n}\n")],
+        "main.go",
+        (6, 5),
+        "Println",
+    );
+}
+
+#[test]
+#[ignore = "uses the real servers in the tools folder"]
+fn real_pyright_from_the_tools_folder() {
+    real_server("python", "real-py", &[("main.py", "import os\nx: int = \"text\"\nos.getc\n")], "main.py", (2, 7), "getcwd");
+}
+
+/// Every server the tools folder offers must start and finish the handshake.
+#[test]
+#[ignore = "uses the real servers in the tools folder"]
+fn every_server_in_the_tools_folder_reaches_ready() {
+    let mut report = Vec::new();
+    for lang in ["rust", "go", "python", "shellscript", "yaml", "dockerfile", "csharp", "terraform", "dart", "kotlin", "java"] {
+        let root = scratch(&format!("ready-{lang}"));
+        let t = match server_for_language(lang, &root) {
+            Ok(t) => t,
+            Err(e) => {
+                report.push((lang, format!("NOT STARTED: {e}")));
+                continue;
+            }
+        };
+        let started = Instant::now();
+        let c = match LspClient::spawn(t.with_root(root.clone())) {
+            Ok(c) => c,
+            Err(e) => {
+                report.push((lang, format!("SPAWN FAILED: {e}")));
+                continue;
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut ready = false;
+        let mut last_log = String::new();
+        while Instant::now() < deadline && !ready {
+            match c.recv_timeout(Duration::from_millis(500)) {
+                Some(LspEvent::Ready) => ready = true,
+                Some(LspEvent::Log(l)) => last_log = l,
+                _ => {}
+            }
+        }
+        report.push((lang, if ready { format!("ready in {:.1}s", started.elapsed().as_secs_f32()) } else { format!("NOT READY after 90s (last log: {last_log:?})") }));
+        c.shutdown();
+    }
+    for (l, r) in &report {
+        eprintln!("{l:12} {r}");
+    }
+    assert!(report.iter().all(|(_, r)| r.starts_with("ready")), "{report:#?}");
 }

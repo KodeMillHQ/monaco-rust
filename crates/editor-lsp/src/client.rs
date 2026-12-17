@@ -39,6 +39,8 @@ pub struct ServerSpec {
     pub command: String,
     /// Arguments.
     pub args: Vec<String>,
+    /// Extra environment variables for the server process.
+    pub env: Vec<(String, String)>,
     /// Workspace root; also the server's working directory.
     pub root: PathBuf,
 }
@@ -844,6 +846,7 @@ impl LspClient {
     pub fn spawn(spec: ServerSpec) -> Result<LspClient, LspError> {
         let mut child = Command::new(&spec.command)
             .args(&spec.args)
+            .envs(spec.env.iter().map(|(k, v)| (k, v)))
             .current_dir(&spec.root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1335,6 +1338,7 @@ mod tests {
         let err = LspClient::spawn(ServerSpec {
             command: "definitely-not-a-real-language-server-binary".into(),
             args: vec![],
+            env: vec![],
             root: std::env::temp_dir(),
         })
         .unwrap_err();

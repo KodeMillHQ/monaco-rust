@@ -3,13 +3,36 @@
 use editor_core::Position;
 use editor_lsp::{
     CodeAction, CompletionItem, CompletionKind, Diagnostic, Location, LspClient, LspEvent, RequestId, Severity as LspSeverity, SignatureHelp, Symbol, TextEdit, TextRange, WorkspaceEdit,
-    path_to_uri, server_for_language, which,
+    path_to_uri, server_for_language,
 };
 use editor_syntax::Lang;
 use editor_view::{CompletionEntry, EditorView, Severity, SignatureInfoView, ViewDiagnostic, ViewEvent, ViewSymbol};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+/// The LSP language id of a file: from its syntax language when it has one,
+/// otherwise from its name, for languages the editor has no colouring for but
+/// the tools folder has a server for (YAML, Dockerfile, Java, Kotlin, C#,
+/// Terraform, Dart).
+pub fn language_id(path: &Path, lang: Option<Lang>) -> Option<&'static str> {
+    if let Some(l) = lang {
+        return Some(l.id());
+    }
+    let name = path.file_name()?.to_str()?;
+    if name == "Dockerfile" || name.starts_with("Dockerfile.") || name.ends_with(".dockerfile") {
+        return Some("dockerfile");
+    }
+    Some(match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "yaml" | "yml" => "yaml",
+        "java" => "java",
+        "kt" | "kts" => "kotlin",
+        "cs" => "csharp",
+        "tf" | "tfvars" => "terraform",
+        "dart" => "dart",
+        _ => return None,
+    })
+}
 
 /// Wait this long after the last edit before sending the new text.
 const SYNC_DELAY: Duration = Duration::from_millis(120);
@@ -82,11 +105,10 @@ impl LspGlue {
     pub fn open(&mut self, view: &mut EditorView, path: Option<&Path>, lang: Option<Lang>) {
         self.close_document();
         view.features = Default::default();
-        let (Some(path), Some(lang)) = (path, lang) else {
+        let Some((path, id)) = path.and_then(|p| Some((p, language_id(p, lang)?))) else {
             self.status.clear();
             return;
         };
-        let id = lang.id();
         if self.lang_id != Some(id) {
             self.stop();
             self.start(id);
@@ -105,14 +127,17 @@ impl LspGlue {
 
     fn start(&mut self, lang_id: &'static str) {
         self.lang_id = Some(lang_id);
-        let Some(template) = self.server_override.clone().or_else(|| server_for_language(lang_id)) else {
-            self.status = format!("LSP: no server known for {lang_id}");
-            return;
+        // servers come from the editor's tools folder, never from PATH
+        let template = match self.server_override.clone() {
+            Some(t) => t,
+            None => match server_for_language(lang_id, &self.root) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.status = format!("LSP: {e}");
+                    return;
+                }
+            },
         };
-        if which(&template.command).is_none() {
-            self.status = format!("LSP: {} not installed", template.command);
-            return;
-        }
         let name = template.command.clone();
         match LspClient::spawn(template.with_root(self.root.clone())) {
             Ok(c) => {
@@ -479,5 +504,33 @@ mod tests {
         assert_eq!(kind_letter(CompletionKind::Method), 'f');
         assert_eq!(kind_letter(CompletionKind::Struct), 'c');
         assert_eq!(kind_letter(CompletionKind::Other), 't');
+    }
+}
+
+#[cfg(test)]
+mod language_id_tests {
+    use super::*;
+
+    #[test]
+    fn files_without_syntax_colouring_still_find_their_server() {
+        let id = |p: &str, l: Option<Lang>| language_id(Path::new(p), l);
+        assert_eq!(id("a/b/config.yml", None), Some("yaml"));
+        assert_eq!(id("ci.yaml", None), Some("yaml"));
+        assert_eq!(id("Dockerfile", None), Some("dockerfile"));
+        assert_eq!(id("Dockerfile.dev", None), Some("dockerfile"));
+        assert_eq!(id("app.dockerfile", None), Some("dockerfile"));
+        assert_eq!(id("Main.java", None), Some("java"));
+        assert_eq!(id("build.gradle.kts", None), Some("kotlin"));
+        assert_eq!(id("Program.cs", None), Some("csharp"));
+        assert_eq!(id("main.tf", None), Some("terraform"));
+        assert_eq!(id("main.dart", None), Some("dart"));
+        assert_eq!(id("notes.txt", None), None);
+        assert_eq!(id("Makefile", None), None);
+    }
+
+    #[test]
+    fn a_syntax_language_keeps_its_own_id() {
+        assert_eq!(language_id(Path::new("x.rs"), Some(Lang::Rust)), Some("rust"));
+        assert_eq!(language_id(Path::new("x.sh"), Some(Lang::Bash)), Some("shellscript"));
     }
 }

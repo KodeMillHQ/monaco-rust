@@ -29,9 +29,28 @@ F8 next problem, F7 next change in a diff, Ctrl+= / Ctrl+- zoom, Alt+Z word wrap
 
 Tabs: Ctrl+Tab / Ctrl+Shift+Tab switch, Ctrl+W closes (twice for a modified file), Ctrl+N opens a new one.
 
-Language features (need the server on `PATH`, e.g. `rust-analyzer`; without it the editor still works
-and the window title says so): F12 definition, Alt+F12 peek, Shift+F12 references, F2 rename,
-Ctrl+. quick fix, Shift+Alt+F format, Ctrl+Shift+O symbols in file.
+Language features: F12 definition, Alt+F12 peek, Shift+F12 references, F2 rename, Ctrl+. quick fix,
+Shift+Alt+F format, Ctrl+Shift+O symbols in file, plus completion, hover and error squiggles.
+
+Language servers are read from one fixed folder, `~/.local/share/kodemill-editor/tools` (the one the
+Kodemill editor installs into). There is deliberately no setting, flag or environment variable to point
+elsewhere, and `PATH` is never searched for servers. Which server runs for which file:
+
+| Files | Server in the folder |
+|---|---|
+| Rust | `rust-analyzer` |
+| Go | `gopls` |
+| Python | pyright (`pyright-langserver`) |
+| Shell | `bash-language-server` |
+| YAML, Dockerfile | `yaml-language-server`, `docker-langserver` |
+| C#, Terraform, Dart | `csharp-ls`, `terraform-ls`, `dart language-server` |
+| Java, Kotlin | `jdtls`, `kotlin-language-server` (with the Java runtimes in the folder) |
+
+The Node-based servers (Python, Shell, YAML, Dockerfile) need `node` on `PATH`; the folder does not ship
+one. Files with no server (JavaScript, TypeScript, JSON, C, CSS, HTML, TOML and anything else) fall back to
+the built-in suggestions. If a server is missing or fails to start, the window title says why. YAML,
+Dockerfile, Java, Kotlin, C#, Terraform and Dart files get their server but no syntax colouring yet. On
+Linux and macOS only; the path is built from `$HOME`.
 
 Suggestions: with a language server they come from it. Without one the editor still lists the language's
 keywords and globals, the words already in the file, and snippets as you type, and Ctrl+Space opens the list

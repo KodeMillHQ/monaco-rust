@@ -893,7 +893,7 @@ mod tests {
     // ---- end to end against the mock language server -----------------------------
 
     fn mock() -> editor_lsp::ServerTemplate {
-        editor_lsp::ServerTemplate { command: "python3".into(), args: vec![concat!(env!("CARGO_MANIFEST_DIR"), "/../editor-lsp/tests/mock_server.py").into()] }
+        editor_lsp::ServerTemplate { command: "python3".into(), args: vec![concat!(env!("CARGO_MANIFEST_DIR"), "/../editor-lsp/tests/mock_server.py").into()], env: vec![] }
     }
 
     fn pump(s: &mut Session, what: &str, done: impl Fn(&mut Session) -> bool) {
@@ -916,6 +916,55 @@ mod tests {
         match s.content_mut() {
             Content::Edit(v) => v,
             Content::Diff(_) => panic!("diff"),
+        }
+    }
+
+    /// The whole path with no mock: file opened in a tab -> server from the
+    /// tools folder -> diagnostics on screen -> completion after a dot.
+    #[test]
+    #[ignore = "uses the real servers in the tools folder"]
+    fn real_servers_from_the_tools_folder_drive_the_session() {
+        fn pump_long(s: &mut Session, what: &str, done: impl Fn(&mut Session) -> bool) {
+            let start = Instant::now();
+            loop {
+                s.tick(Instant::now());
+                if done(s) {
+                    return;
+                }
+                assert!(start.elapsed().as_secs() < 90, "timed out waiting for: {what}; title: {}", s.title());
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        // (file, other files, text, typed at the end, expected completion, expected title word)
+        let cases: [(&str, &[(&str, &str)], &str, &str, Option<&str>, &str); 3] = [
+            ("main.py", &[], "import os\nx: int = \"text\"\n", "os.", Some("getcwd"), "python ready"),
+            ("main.go", &[("go.mod", "module smoke\n\ngo 1.21\n")], "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tvar n int = \"text\"\n\t", "fmt.", Some("Println"), "go ready"),
+            // no syntax colouring for YAML, but it still gets its server
+            ("config.yml", &[], "key: [1, 2\nother: {\n", "", None, "yaml ready"),
+        ];
+        for (name, extra, text, typed, want, ready) in cases {
+            let d = tmp(&format!("real-{name}"));
+            for (f, t) in extra {
+                std::fs::write(d.join(f), t).unwrap();
+            }
+            let doc = d.join(name);
+            std::fs::write(&doc, text).unwrap();
+            let mut s = session();
+            assert!(s.tabs[s.active].lsp.status.is_empty());
+            s.open_file(&doc, true);
+            pump_long(&mut s, &format!("{name}: server ready"), |s| s.title().contains(ready));
+            pump_long(&mut s, &format!("{name}: diagnostics"), |s| !view_of(s).diagnostics.is_empty());
+            eprintln!("{name}: {} diagnostic(s), first: {:?}", view_of(&mut s).diagnostics.len(), view_of(&mut s).diagnostics[0].message.lines().next());
+            if let Some(want) = want {
+                let end = view_of(&mut s).editor.text().len();
+                view_of(&mut s).jump_to(end);
+                for c in typed.chars() {
+                    s.input(InputEvent::Text(c.to_string()));
+                }
+                pump_long(&mut s, &format!("{name}: completion {want}"), |s| view_of(s).completion.as_ref().is_some_and(|p| p.all.iter().any(|e| e.label.starts_with(want))));
+                eprintln!("{name}: completion list offers {want}");
+            }
+            let _ = std::fs::remove_dir_all(d);
         }
     }
 

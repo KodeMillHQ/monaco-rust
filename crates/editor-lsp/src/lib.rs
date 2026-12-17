@@ -15,7 +15,8 @@
 //! use editor_lsp::{LspClient, LspEvent, server_for_language};
 //! use std::time::Duration;
 //!
-//! if let Some(t) = server_for_language("rust") {
+//! // servers come from ~/.local/share/kodemill-editor/tools (fixed, never PATH)
+//! if let Ok(t) = server_for_language("rust", "/path/to/project".as_ref()) {
 //!     let client = LspClient::spawn(t.with_root("/path/to/project".into())).unwrap();
 //!     client.did_open("file:///path/to/project/src/main.rs", "rust", "fn main() {}").unwrap();
 //!     let id = client.hover("file:///path/to/project/src/main.rs", (0, 3));
@@ -34,10 +35,12 @@ mod convert;
 pub mod framing;
 mod servers;
 mod text;
+pub mod tools;
 mod types;
 
 pub use client::{DEFAULT_SHUTDOWN_TIMEOUT, LspClient, LspError, LspEvent, ServerSpec};
-pub use servers::{ServerTemplate, server_for_language, server_for_language_with, which, which_in};
+pub use servers::{ServerTemplate, which, which_in};
+pub use tools::{ToolsError, server_for_language, tools_dir};
 pub use text::{DocText, char_col_to_utf16, path_to_uri, uri_to_path, utf16_to_char_col};
 pub use types::{
     CodeAction, Command, CompletionItem, CompletionKind, Diagnostic, FileEdit, Location, Position,
