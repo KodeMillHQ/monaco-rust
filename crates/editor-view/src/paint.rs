@@ -947,7 +947,10 @@ impl EditorView {
         let errs = self.diagnostics.iter().filter(|d| d.severity == Severity::Error).count();
         let warns = self.diagnostics.iter().filter(|d| d.severity == Severity::Warning).count();
         x = cv.text(x, y, &format!("✖ {errs}  ⚠ {warns}"), th.status_fg);
-        let _ = x;
+        if !self.status_note.is_empty() {
+            x += 2.0 * g.cell_w;
+            cv.text(x, y, &self.status_note, th.status_fg);
+        }
         let eol = match self.editor.buffer().eol() {
             editor_core::Eol::Lf => "LF",
             editor_core::Eol::CrLf => "CRLF",

@@ -957,3 +957,15 @@ fn every_language_is_painted_in_several_theme_colours() {
         shot(&mut v, &format!("lang_{}", lang.id()));
     }
 }
+
+#[test]
+fn the_host_note_is_drawn_in_the_status_bar() {
+    let mut v = view("fn main() {}\n");
+    let glyphs = |v: &mut EditorView| -> String {
+        let f = v.paint();
+        f.layers.iter().flat_map(|l| &l.items).filter_map(|i| if let editor_view::Item::Glyph { ch, .. } = i { Some(*ch) } else { None }).collect()
+    };
+    assert!(!glyphs(&mut v).contains("branch-x"));
+    v.status_note = "branch-x".into();
+    assert!(glyphs(&mut v).contains("branch-x"));
+}

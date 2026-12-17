@@ -229,6 +229,8 @@ pub struct EditorView {
     pub window_focused: bool,
     pub features: LanguageFeatures,
     pub file_name: String,
+    /// Text the host wants in the status bar, after the problem counts (a folder, a branch, a server state).
+    pub status_note: String,
     drag: Drag,
     drag_base: Option<SelectionSet>,
     /// Ctrl held during a text drag: copy instead of move.
@@ -293,6 +295,7 @@ impl EditorView {
             window_focused: true,
             features: LanguageFeatures::default(),
             file_name: "untitled".into(),
+            status_note: String::new(),
             drag: Drag::None,
             drag_base: None,
             drag_copy: false,
