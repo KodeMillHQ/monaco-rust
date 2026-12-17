@@ -1,4 +1,6 @@
-# Kodemill editor (Rust)
+# monaco-rust
+
+A Monaco-style code editor written from scratch in Rust: same feel, shortcuts and features, own code. Native window, GPU rendering, embeddable as a library.
 
 A native, GPU-rendered code editor widget with a demo app. Layers (dependencies point down):
 
