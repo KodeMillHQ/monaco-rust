@@ -8,6 +8,7 @@ pub mod fold;
 pub mod frame;
 pub mod glyphs;
 pub mod input;
+pub mod knowledge;
 pub mod raster;
 pub mod scopes;
 pub mod snippet;

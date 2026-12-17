@@ -33,6 +33,12 @@ Language features (need the server on `PATH`, e.g. `rust-analyzer`; without it t
 and the window title says so): F12 definition, Alt+F12 peek, Shift+F12 references, F2 rename,
 Ctrl+. quick fix, Shift+Alt+F format, Ctrl+Shift+O symbols in file.
 
+Suggestions: with a language server they come from it. Without one the editor still lists the language's
+keywords and globals, the words already in the file, and snippets as you type, and Ctrl+Space opens the list
+on demand. After `console.`, `Math.`, `JSON.`, `document.`, `process.` (JavaScript/TypeScript), `os.`, `math.`
+(Python), `fmt.`, `strings.` (Go) or `std::` (Rust) it lists that object's members with their signatures.
+These built-in tables are small and hand-written, not a type checker: for `myObject.` you need a server.
+
 Editing: snippets (type a prefix and Tab, or pick one from the completion list; Tab / Shift+Tab walk
 the tab stops, Esc leaves), right-click menu, drag selected text to move it (hold Ctrl to copy), sticky
 scroll, bracket-pair colours, breadcrumbs (palette: "Toggle Breadcrumbs"), editable diff (`--edit`, Ctrl+S saves).

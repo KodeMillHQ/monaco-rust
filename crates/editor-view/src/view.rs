@@ -1110,12 +1110,20 @@ impl EditorView {
         if self.features.signature && self.features.signature_triggers.contains(&c) {
             self.events.push(ViewEvent::RequestSignatureHelp { offset: caret });
         }
-        // without a language server: the words of the document, and snippets
-        if self.completion.is_none() && !self.features.completion && !self.editor.selections().is_multi() && editor_core::motion::is_word_char(c) && !self.in_prose(caret) {
-            let n = self.editor.buffer().chars_backward(caret).take_while(|&c| editor_core::motion::is_word_char(c)).count();
-            if n >= 2 {
-                let words = self.word_entries(caret - n, caret);
-                self.set_completions(words);
+        // without a language server: what the editor knows of the language, the
+        // words of the document, and snippets
+        if self.completion.is_none() && !self.features.completion && !self.editor.selections().is_multi() && !self.in_prose(caret) {
+            if editor_core::motion::is_word_char(c) {
+                let n = self.editor.buffer().chars_backward(caret).take_while(|&c| editor_core::motion::is_word_char(c)).count();
+                if n >= 2 {
+                    let items = self.local_suggestions(caret - n, caret);
+                    self.set_completions(items);
+                }
+            } else if c == '.' || c == ':' {
+                // `console.` lists its members, but only where they are known
+                if let Some(items) = self.member_entries(caret) {
+                    self.set_completions(items);
+                }
             }
         }
         if self.completion.is_none() && self.features.completion && !self.editor.selections().is_multi() {
@@ -1223,6 +1231,75 @@ impl EditorView {
         let col = p.col.saturating_sub(1);
         let spans = self.highlighter.spans_for_lines(buf, p.line, p.line + 1);
         spans.first().is_some_and(|sp| sp.iter().any(|s| s.start_col <= col && col < s.end_col && matches!(s.kind, editor_syntax::TokenKind::String | editor_syntax::TokenKind::Comment)))
+    }
+
+    /// The name before the member separator that ends just before `anchor`
+    /// (`console` in `console.|`, `std` in `std::|`).
+    fn member_receiver(&self, anchor: usize) -> Option<String> {
+        let buf = self.editor.buffer();
+        let mut back = buf.chars_backward(anchor);
+        let sep = match (back.next(), back.next()) {
+            (Some('.'), _) => 1,
+            (Some(':'), Some(':')) if self.lang == Some(Lang::Rust) => 2,
+            _ => return None,
+        };
+        let mut name: Vec<char> = buf.chars_backward(anchor - sep).take_while(|&c| editor_core::motion::is_word_char(c)).collect();
+        name.reverse();
+        (!name.is_empty()).then(|| name.into_iter().collect())
+    }
+
+    fn known_entry(k: crate::knowledge::Known) -> CompletionEntry {
+        CompletionEntry {
+            label: k.name.to_string(),
+            detail: k.detail.to_string(),
+            kind: k.kind,
+            insert_text: k.name.to_string(),
+            filter_text: k.name.to_string(),
+            sort_text: k.name.to_lowercase(),
+            replace: None,
+            snippet: false,
+        }
+    }
+
+    /// The members of the well-known object before the separator at `anchor`, if it is one.
+    fn member_entries(&self, anchor: usize) -> Option<Vec<CompletionEntry>> {
+        let receiver = self.member_receiver(anchor)?;
+        let known = crate::knowledge::members(self.lang?, &receiver)?;
+        Some(known.into_iter().map(Self::known_entry).collect())
+    }
+
+    /// Suggestions for the word at `anchor..caret` when no language server
+    /// answers: the members of a known object after `.`, otherwise the
+    /// language's keywords and globals plus the words of the document.
+    fn local_suggestions(&self, anchor: usize, caret: usize) -> Vec<CompletionEntry> {
+        if let Some(members) = self.member_entries(anchor) {
+            return members;
+        }
+        let mut items: Vec<CompletionEntry> = Vec::new();
+        if self.member_receiver(anchor).is_none() {
+            if let Some(lang) = self.lang {
+                items.extend(crate::knowledge::globals(lang).into_iter().map(Self::known_entry));
+            }
+        }
+        let known: std::collections::HashSet<String> = items.iter().map(|e| e.label.clone()).collect();
+        let mut words = self.word_entries(anchor, caret);
+        words.retain(|w| !known.contains(&w.label));
+        for w in &mut words {
+            w.sort_text = format!("~~{}", w.sort_text);
+        }
+        items.extend(words);
+        items
+    }
+
+    /// Ctrl+Space with no language server: open the list on demand.
+    fn open_local_suggest(&mut self) {
+        if self.editor.selections().is_multi() {
+            return;
+        }
+        let caret = self.editor.selections().primary().head;
+        let n = self.editor.buffer().chars_backward(caret).take_while(|&c| editor_core::motion::is_word_char(c)).count();
+        let items = self.local_suggestions(caret - n, caret);
+        self.set_completions(items);
     }
 
     /// Suggestions made of the words already in the document, for the word
@@ -1607,8 +1684,12 @@ impl EditorView {
             }
             Action::ToggleTheme => self.theme = if self.theme.dark { Theme::light() } else { Theme::dark() },
             Action::TriggerSuggest => {
-                let offset = self.editor.selections().primary().head;
-                self.events.push(ViewEvent::RequestCompletion { offset, trigger: None });
+                if self.features.completion {
+                    let offset = self.editor.selections().primary().head;
+                    self.events.push(ViewEvent::RequestCompletion { offset, trigger: None });
+                } else {
+                    self.open_local_suggest();
+                }
             }
             Action::TriggerSignatureHelp => {
                 let offset = self.editor.selections().primary().head;

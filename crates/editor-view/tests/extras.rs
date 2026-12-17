@@ -569,6 +569,9 @@ fn the_completion_popup_offers_snippets_and_enter_expands_them() {
     let p = v.completion.as_ref().expect("snippet popup");
     assert!(p.all.iter().any(|e| e.label == "main" && e.snippet));
     shot(&mut v, "extras_snippet_popup");
+    // "ma" also matches the keyword `match`; one more letter leaves only the snippet
+    text(&mut v, "i");
+    assert_eq!(labels(&v), vec!["main"]);
     key(&mut v, Key::Enter, Mods::NONE);
     assert_eq!(v.editor.text(), "fn main() {\n    \n}");
     let head = v.editor.selections().primary().head;
@@ -815,5 +818,108 @@ fn short_words_and_single_letters_stay_quiet() {
     type_chars(&mut v, "a");
     assert!(v.completion.is_none());
     type_chars(&mut v, "b");
-    assert!(v.completion.as_ref().is_none_or(|p| p.all.iter().all(|e| e.label.chars().count() >= 3)));
+    // the language's own two-letter keywords (`as`, `fn`, `in`) are fine; document words need 3 letters
+    assert!(v.completion.as_ref().is_none_or(|p| p.all.iter().filter(|e| e.kind == 't').all(|e| e.label.chars().count() >= 3)));
+}
+
+// ---- Ctrl+Space and member lists with no language server -----------------------------------------
+
+fn js(text: &str) -> EditorView {
+    let mut v = plain(text);
+    v.set_language(Some(Lang::JavaScript));
+    key(&mut v, Key::End, Mods::CTRL);
+    v
+}
+
+fn labels(v: &EditorView) -> Vec<String> {
+    let p = v.completion.as_ref().expect("popup");
+    p.shown.iter().map(|&i| p.all[i].label.clone()).collect()
+}
+
+#[test]
+fn typing_a_dot_after_console_lists_its_members_with_signatures() {
+    let mut v = js("console");
+    text(&mut v, ".");
+    let l = labels(&v);
+    for want in ["log", "error", "warn", "info", "table", "group", "time"] {
+        assert!(l.iter().any(|x| x == want), "{want} in {l:?}");
+    }
+    let p = v.completion.as_ref().unwrap();
+    let log = &p.all[p.shown.iter().copied().find(|&i| p.all[i].label == "log").unwrap()];
+    assert_eq!((log.kind, log.detail.as_str()), ('m', "(...data: any[]): void"));
+    shot(&mut v, "extras_console_members");
+    // typing narrows the list, Enter inserts the member
+    type_chars(&mut v, "er");
+    assert_eq!(labels(&v)[0], "error");
+    key(&mut v, Key::Enter, Mods::NONE);
+    assert_eq!(v.editor.text(), "console.error");
+}
+
+#[test]
+fn a_dot_after_an_unknown_name_stays_quiet() {
+    let mut v = js("myObject");
+    text(&mut v, ".");
+    assert!(v.completion.is_none());
+    let mut v = js("1");
+    text(&mut v, ".");
+    assert!(v.completion.is_none());
+}
+
+#[test]
+fn ctrl_space_lists_keywords_globals_and_document_words_at_an_empty_prefix() {
+    let mut v = js("const myHelperValue = 1;\n");
+    key(&mut v, Key::Char(' '), Mods::CTRL);
+    let l = labels(&v);
+    for want in ["console", "Math", "function", "return", "setTimeout", "myHelperValue"] {
+        assert!(l.iter().any(|x| x == want), "{want} missing");
+    }
+    // document words come after the language's own names
+    let pos = |w: &str| l.iter().position(|x| x == w).unwrap();
+    assert!(pos("console") < pos("myHelperValue"));
+    shot(&mut v, "extras_ctrl_space");
+    key(&mut v, Key::Escape, Mods::NONE);
+    assert!(v.completion.is_none());
+}
+
+#[test]
+fn ctrl_space_after_a_prefix_filters_and_after_a_dot_shows_members() {
+    let mut v = js("con");
+    key(&mut v, Key::Char(' '), Mods::CTRL);
+    assert!(labels(&v).iter().any(|x| x == "console"));
+    assert!(labels(&v).iter().all(|x| x != "Math"));
+    key(&mut v, Key::Escape, Mods::NONE);
+
+    let mut v = js("Math.");
+    key(&mut v, Key::Char(' '), Mods::CTRL);
+    let l = labels(&v);
+    assert!(l.iter().any(|x| x == "floor") && l.iter().any(|x| x == "PI"));
+    assert!(l.iter().all(|x| x != "console"), "members only after a dot");
+}
+
+#[test]
+fn ctrl_space_works_inside_comments_even_though_typing_does_not_pop_up() {
+    let mut v = js("// con");
+    key(&mut v, Key::Char(' '), Mods::CTRL);
+    assert!(v.completion.is_some());
+}
+
+#[test]
+fn rust_gets_path_members_after_double_colon_and_macros() {
+    let mut v = view("");
+    v.set_snippets(Vec::new());
+    type_chars(&mut v, "std::");
+    assert!(labels(&v).iter().any(|x| x == "collections"));
+    key(&mut v, Key::Escape, Mods::NONE);
+    type_chars(&mut v, "\nprint");
+    assert!(labels(&v).iter().any(|x| x == "println!"));
+}
+
+#[test]
+fn a_language_server_keeps_ctrl_space_for_itself() {
+    let mut v = js("con");
+    v.features.completion = true;
+    v.drain_events();
+    key(&mut v, Key::Char(' '), Mods::CTRL);
+    assert!(v.completion.is_none());
+    assert!(v.drain_events().iter().any(|e| matches!(e, editor_view::ViewEvent::RequestCompletion { trigger: None, .. })));
 }
