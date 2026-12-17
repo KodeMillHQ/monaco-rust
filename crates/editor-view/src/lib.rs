@@ -25,7 +25,7 @@ pub use theme::Theme;
 pub use input::{Action, InputEvent, Key, Mods, MouseButton};
 pub use view::{EditorView, Geometry, LanguageFeatures, ViewEvent, ViewOptions};
 pub use snippet::Snippet;
-pub use widgets::{CompletionEntry, ContextMenu, MenuCmd, MenuItem, PeekData, PickerData, PickerItem, Severity, SignatureInfoView, ViewDiagnostic, ViewSymbol};
+pub use widgets::{CompletionEntry, ContextMenu, MenuCmd, MenuItem, PeekData, PickerData, PickerItem, LineMark, LineMarkKind, Severity, SignatureInfoView, ViewDiagnostic, ViewSymbol};
 pub use diffview::{DiffMode, DiffView};
 pub use tabs::{TabBar, TabHit, TabInfo};
 pub use paint::{Canvas, fit, text_cells};

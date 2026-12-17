@@ -52,6 +52,10 @@ pub struct Theme {
     pub diff_added_inner: Color,
     pub diff_removed_inner: Color,
     pub diff_filler: Color,
+    /// Gutter bars for lines a host reports as added, changed or with deleted lines after them.
+    pub mark_added: Color,
+    pub mark_modified: Color,
+    pub mark_deleted: Color,
     pub tokens: TokenColors,
 }
 
@@ -151,6 +155,9 @@ impl Theme {
             diff_added_inner: Color::rgba(155, 185, 85, 90),
             diff_removed_inner: Color::rgba(255, 0, 0, 90),
             diff_filler: Color::rgba(255, 255, 255, 8),
+            mark_added: c(0x587c0c),
+            mark_modified: c(0x0c7d9d),
+            mark_deleted: c(0x94151b),
             tokens: TokenColors {
                 keyword: c(0x569cd6),
                 string: c(0xce9178),
@@ -222,6 +229,9 @@ impl Theme {
             diff_added_inner: Color::rgba(155, 185, 85, 130),
             diff_removed_inner: Color::rgba(255, 0, 0, 90),
             diff_filler: Color::rgba(0, 0, 0, 10),
+            mark_added: c(0x48985d),
+            mark_modified: c(0x2090d3),
+            mark_deleted: c(0xe51400),
             tokens: TokenColors {
                 keyword: c(0x0000ff),
                 string: c(0xa31515),

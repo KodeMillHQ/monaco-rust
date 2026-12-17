@@ -3,7 +3,7 @@
 
 use crate::frame::{Color, Frame, GlyphStyle, Item, Layer, Rect};
 use crate::view::{EditorView, Focus, Geometry};
-use crate::widgets::{FindFocus, PickerMode, Severity, TextField};
+use crate::widgets::{FindFocus, LineMarkKind, PickerMode, Severity, TextField};
 use editor_syntax::Span;
 use unicode_width::UnicodeWidthChar;
 
@@ -746,6 +746,16 @@ impl EditorView {
                 };
                 let d = (g.line_h * 0.45).round();
                 cv.rect(Rect::new(2.0 * self.scale, y + (g.line_h - d) / 2.0, d.min(g.num_x - 2.0 * self.scale - 1.0).max(3.0), d), color);
+            }
+            if let Some(m) = self.line_marks.iter().find(|m| m.line == line) {
+                let (color, bar_h) = match m.kind {
+                    LineMarkKind::Added => (th.mark_added, g.line_h),
+                    LineMarkKind::Modified => (th.mark_modified, g.line_h),
+                    LineMarkKind::Deleted => (th.mark_deleted, (2.0 * self.scale).round().max(2.0)),
+                };
+                // In the padding between the fold column and the text; a deletion is a short bar on the line's top edge.
+                let w = (3.0 * self.scale).round().max(2.0);
+                cv.rect(Rect::new(g.gutter.right() - w - self.scale.round().max(1.0), y, w, bar_h), color);
             }
             if self.options.folding {
                 if let Some(r) = self.folds.region_starting_at(line) {

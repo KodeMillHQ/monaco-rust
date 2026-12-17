@@ -986,3 +986,28 @@ fn a_host_prompt_answers_with_the_typed_text_and_escape_stays_silent() {
     key(&mut v, Key::Enter, Mods::NONE);
     assert!(v.drain_events().iter().all(|e| !matches!(e, editor_view::ViewEvent::PromptSubmitted(_))));
 }
+
+#[test]
+fn the_host_can_draw_change_bars_in_the_gutter() {
+    use editor_view::{Item, LineMark, LineMarkKind, Rect};
+    let mut v = view("one\ntwo\nthree\nfour\n");
+    let g = v.geometry();
+    let bar_color = |v: &mut EditorView, color: editor_view::Color| -> Vec<Rect> {
+        let g = v.geometry();
+        let f = v.paint();
+        f.layers.iter().flat_map(|l| &l.items).filter_map(|i| match i { Item::Rect { rect, color: c } if *c == color && rect.x > g.gutter.right() - 12.0 && rect.right() <= g.gutter.right() => Some(*rect), _ => None }).collect()
+    };
+    let th = v.theme.clone();
+    assert!(bar_color(&mut v, th.mark_added).is_empty() && bar_color(&mut v, th.mark_modified).is_empty());
+    v.set_line_marks(vec![LineMark { line: 1, kind: LineMarkKind::Added }, LineMark { line: 2, kind: LineMarkKind::Modified }, LineMark { line: 3, kind: LineMarkKind::Deleted }]);
+    let added = bar_color(&mut v, th.mark_added);
+    let modified = bar_color(&mut v, th.mark_modified);
+    let deleted = bar_color(&mut v, th.mark_deleted);
+    assert_eq!((added.len(), modified.len(), deleted.len()), (1, 1, 1));
+    assert_eq!(added[0].h, g.line_h, "an added line has a full-height bar");
+    assert!(deleted[0].h < g.line_h / 2.0, "a deletion is a short mark");
+    assert!(added[0].y < modified[0].y && modified[0].y < deleted[0].y, "bars follow their lines");
+    assert!(added[0].right() <= g.gutter.right() && added[0].x >= g.gutter.x + g.gutter.w - 12.0, "inside the gutter, next to the text");
+    v.set_line_marks(Vec::new());
+    assert!(bar_color(&mut v, th.mark_added).is_empty());
+}

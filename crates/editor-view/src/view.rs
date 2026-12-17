@@ -228,6 +228,9 @@ pub struct EditorView {
     pub(crate) hover_asked: Option<usize>,
     pub signature: Option<SignatureInfoView>,
     pub diagnostics: Vec<ViewDiagnostic>,
+    /// Change bars in the gutter, set by the host. Lines are 0-based and do not move with edits: the host
+    /// recomputes them when the text changes.
+    pub line_marks: Vec<LineMark>,
     pub focus: Focus,
     pub window_focused: bool,
     pub features: LanguageFeatures,
@@ -295,6 +298,7 @@ impl EditorView {
             hover_asked: None,
             signature: None,
             diagnostics: Vec::new(),
+            line_marks: Vec::new(),
             focus: Focus::Editor,
             window_focused: true,
             features: LanguageFeatures::default(),
@@ -992,6 +996,11 @@ impl EditorView {
 
     pub fn set_diagnostics(&mut self, d: Vec<ViewDiagnostic>) {
         self.diagnostics = d;
+    }
+
+    /// Draw change bars in the gutter (see [`LineMark`]). Replaces the previous set.
+    pub fn set_line_marks(&mut self, marks: Vec<LineMark>) {
+        self.line_marks = marks;
     }
 
     pub fn set_hover_text(&mut self, offset: usize, text: Option<String>) {

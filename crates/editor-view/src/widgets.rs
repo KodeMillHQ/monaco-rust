@@ -407,6 +407,22 @@ pub struct ViewDiagnostic {
     pub source: String,
 }
 
+/// How a line differs from some other version of the file (the host decides which: git, a snapshot ...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineMarkKind {
+    Added,
+    Modified,
+    /// Lines were removed just before this line.
+    Deleted,
+}
+
+/// A change bar for one line (0-based) in the gutter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineMark {
+    pub line: usize,
+    pub kind: LineMarkKind,
+}
+
 /// A symbol of the document (outline entry), in char offsets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewSymbol {
