@@ -923,3 +923,37 @@ fn a_language_server_keeps_ctrl_space_for_itself() {
     assert!(v.completion.is_none());
     assert!(v.drain_events().iter().any(|e| matches!(e, editor_view::ViewEvent::RequestCompletion { trigger: None, .. })));
 }
+
+// ---- syntax colours reach the screen for every language ------------------------------------------
+
+#[test]
+fn every_language_is_painted_in_several_theme_colours() {
+    let samples: [(Lang, &str); 10] = [
+        (Lang::JavaScript, "// greet\nconst user = { name: \"Ada\", age: 36 };\nfunction greet(p) {\n  return `hi ${p.name}`;\n}\n"),
+        (Lang::TypeScript, "// greet\ninterface User { name: string; age: number }\nexport function greet(p: User): string {\n  return \"hi \" + p.name;\n}\n"),
+        (Lang::Json, "{\n  \"name\": \"demo\",\n  \"version\": 3,\n  \"private\": true,\n  \"tags\": [\"a\", \"b\"]\n}\n"),
+        (Lang::Yaml, "# service\nname: demo\nreplicas: 3\nenabled: true\nitems:\n  - \"one\"\n  - two\n"),
+        (Lang::Dockerfile, "# build image\nFROM rust:1.80 AS build\nWORKDIR /app\nENV MODE=\"release\"\nRUN cargo build --release\n"),
+        (Lang::Java, "// entry\npublic class Main {\n    private int count = 3;\n    public static void main(String[] args) {\n        System.out.println(\"hi\");\n    }\n}\n"),
+        (Lang::Kotlin, "// entry\npackage demo\nclass Main(val name: String) {\n    fun greet(n: Int): String {\n        return if (n > 1) \"hi $name\" else null.toString()\n    }\n}\n"),
+        (Lang::CSharp, "// entry\nusing System;\npublic class Main {\n    private int count = 3;\n    public static void Run(string[] args) {\n        Console.WriteLine(\"hi\");\n    }\n}\n"),
+        (Lang::Terraform, "# web server\nresource \"aws_instance\" \"web\" {\n  ami   = var.ami\n  count = 3\n  on    = true\n  name  = \"x-${var.name}\"\n}\n"),
+        (Lang::Dart, "// entry\nimport 'dart:io';\nclass Main {\n  final int count = 3;\n  void run(String name) {\n    print('hi $name');\n  }\n}\n"),
+    ];
+    for (lang, text) in samples {
+        let mut v = plain(text);
+        v.set_language(Some(lang));
+        let frame = v.paint();
+        let colors: std::collections::HashSet<String> = frame
+            .layers
+            .iter()
+            .flat_map(|l| l.items.iter())
+            .filter_map(|it| match it {
+                editor_view::Item::Glyph { color, y, .. } if *y > 5.0 && *y < 200.0 => Some(format!("{color:?}")),
+                _ => None,
+            })
+            .collect();
+        assert!(colors.len() >= 5, "{lang:?}: only {} distinct text colours on screen", colors.len());
+        shot(&mut v, &format!("lang_{}", lang.id()));
+    }
+}

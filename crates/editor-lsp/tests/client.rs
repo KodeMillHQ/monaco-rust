@@ -827,7 +827,7 @@ fn server_lookup_uses_the_tools_folder_only() {
     let root = scratch("lookup");
     // a language the folder has no server for
     assert!(matches!(server_for_language("no-such-language", &root), Err(editor_lsp::ToolsError::NoServerFor(_))));
-    assert!(matches!(server_for_language("typescript", &root), Err(editor_lsp::ToolsError::NoServerFor(_))));
+    assert!(matches!(server_for_language("cobol", &root), Err(editor_lsp::ToolsError::NoServerFor(_))));
     // whatever resolves points into the fixed folder, never at a bare name for PATH
     if let Ok(t) = server_for_language("rust", &root) {
         let tools = editor_lsp::tools_dir().unwrap();

@@ -12,6 +12,8 @@
 //! | `rust` | `rust` | `servers/rust/rust-analyzer` |
 //! | `go` | `go` | `servers/go/gopls` |
 //! | `python` | `python` | `node servers/python/node_modules/.bin/pyright-langserver --stdio` |
+//! | `typescript`, `javascript` (and `*react`) | `typescript` | `node …/typescript-language-server --stdio` (needs `typescript` installed beside it) |
+//! | `json`, `jsonc` | `json` | `node …/vscode-json-language-server --stdio` |
 //! | `shellscript` | `shell` | `node …/bash-language-server start` |
 //! | `yaml` | `yaml` | `node …/yaml-language-server --stdio` |
 //! | `dockerfile` | `dockerfile` | `node …/docker-langserver --stdio` |
@@ -91,6 +93,8 @@ pub fn server_id(language_id: &str) -> Option<&'static str> {
         "go" => "go",
         "python" => "python",
         "shellscript" | "shell" | "bash" | "sh" => "shell",
+        "typescript" | "javascript" | "typescriptreact" | "javascriptreact" => "typescript",
+        "json" | "jsonc" => "json",
         "yaml" => "yaml",
         "dockerfile" => "dockerfile",
         "csharp" => "csharp",
@@ -181,6 +185,8 @@ pub fn resolve_in(tools: &Path, state: &Path, node: Option<&Path>, language_id: 
         "terraform" => Ok(plain(installed("terraform-ls")?, &["serve"])),
         "dart" => Ok(plain(installed("dart-sdk/bin/dart")?, &["language-server", "--protocol=lsp", "--client-id=kodemill-editor-rust"])),
         "python" => npm("pyright-langserver", &["--stdio"]),
+        "typescript" => npm("typescript-language-server", &["--stdio"]),
+        "json" => npm("vscode-json-language-server", &["--stdio"]),
         "shell" => npm("bash-language-server", &["start"]),
         "yaml" => npm("yaml-language-server", &["--stdio"]),
         "dockerfile" => npm("docker-langserver", &["--stdio"]),
@@ -281,6 +287,26 @@ mod tests {
     }
 
     #[test]
+    fn javascript_typescript_and_json_servers_resolve_once_installed_in_the_folder() {
+        let t = fake_tools("tsjson");
+        // not installed yet: reported, not guessed, and PATH is not consulted
+        assert_eq!(go(&t, "typescript").unwrap_err(), ToolsError::NotInstalled { server: "typescript" });
+        assert_eq!(go(&t, "json").unwrap_err(), ToolsError::NotInstalled { server: "json" });
+        put(&t, "servers/typescript/node_modules/.bin/typescript-language-server");
+        put(&t, "servers/json/node_modules/.bin/vscode-json-language-server");
+        for lang in ["typescript", "javascript", "typescriptreact", "javascriptreact"] {
+            let s = go(&t, lang).unwrap();
+            assert_eq!(s.command, "/usr/bin/node");
+            assert!(s.args[0].ends_with("servers/typescript/node_modules/.bin/typescript-language-server"), "{lang}: {:?}", s.args);
+            assert_eq!(s.args[1..], ["--stdio"]);
+        }
+        for lang in ["json", "jsonc"] {
+            let s = go(&t, lang).unwrap();
+            assert!(s.args[0].ends_with("servers/json/node_modules/.bin/vscode-json-language-server"), "{lang}: {:?}", s.args);
+        }
+    }
+
+    #[test]
     fn without_node_the_npm_servers_say_so() {
         let t = fake_tools("nonode");
         put(&t, "servers/python/node_modules/.bin/pyright-langserver");
@@ -293,7 +319,7 @@ mod tests {
     fn missing_servers_and_unknown_languages_are_reported_not_guessed() {
         let t = fake_tools("missing");
         assert_eq!(go(&t, "rust").unwrap_err(), ToolsError::NotInstalled { server: "rust" });
-        assert_eq!(go(&t, "typescript").unwrap_err(), ToolsError::NoServerFor("typescript".into()));
+        assert_eq!(go(&t, "cobol").unwrap_err(), ToolsError::NoServerFor("cobol".into()));
         assert_eq!(go(&t, "c").unwrap_err().to_string(), "no server for c in the tools folder");
     }
 

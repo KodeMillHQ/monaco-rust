@@ -7,7 +7,7 @@ A native, GPU-rendered code editor widget with a demo app. Layers (dependencies 
 | crate | role |
 |---|---|
 | `editor-core` | headless text engine: rope buffer, multi-cursor selections, undo, commands, find |
-| `editor-syntax` | tree-sitter highlighting (12 languages), bracket matching |
+| `editor-syntax` | tree-sitter highlighting (19 languages), bracket matching |
 | `editor-diff` | line + word diff, side-by-side/inline rows |
 | `editor-lsp` | language-server client (std threads, no async runtime) |
 | `editor-view` | `EditorView` / `DiffView`: layout, input, widgets, display list, software rasterizer |
@@ -45,12 +45,18 @@ elsewhere, and `PATH` is never searched for servers. Which server runs for which
 | YAML, Dockerfile | `yaml-language-server`, `docker-langserver` |
 | C#, Terraform, Dart | `csharp-ls`, `terraform-ls`, `dart language-server` |
 | Java, Kotlin | `jdtls`, `kotlin-language-server` (with the Java runtimes in the folder) |
+| JavaScript, TypeScript | `typescript-language-server` in `servers/typescript` (with `typescript` beside it) |
+| JSON | `vscode-json-language-server` in `servers/json` |
 
-The Node-based servers (Python, Shell, YAML, Dockerfile) need `node` on `PATH`; the folder does not ship
-one. Files with no server (JavaScript, TypeScript, JSON, C, CSS, HTML, TOML and anything else) fall back to
-the built-in suggestions. If a server is missing or fails to start, the window title says why. YAML,
-Dockerfile, Java, Kotlin, C#, Terraform and Dart files get their server but no syntax colouring yet. On
-Linux and macOS only; the path is built from `$HOME`.
+The Node-based servers need `node` on `PATH`; the folder does not ship one. A server that is not in the
+folder (today the JavaScript/TypeScript and JSON ones, and anything for C, CSS, HTML, TOML) is reported
+in the window title, and the editor falls back to the built-in suggestions. On Linux and macOS only; the
+path is built from `$HOME`.
+
+Syntax colours (tree-sitter) cover 19 languages: Rust, Go, Python, C, Java, Kotlin, C#, Dart,
+JavaScript, TypeScript/TSX, JSON, YAML, TOML, CSS, HTML, Bash, Dockerfile/Containerfile, and Terraform/HCL.
+The Kotlin and HCL highlight queries are our own (`crates/editor-syntax/queries/`); the others come with
+their grammar crates.
 
 Suggestions: with a language server they come from it. Without one the editor still lists the language's
 keywords and globals, the words already in the file, and snippets as you type, and Ctrl+Space opens the list

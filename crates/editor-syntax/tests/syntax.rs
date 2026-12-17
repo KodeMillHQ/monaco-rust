@@ -250,6 +250,13 @@ fn every_language_builds_and_parses_without_errors() {
         (Lang::Bash, "echo hi\n"),
         (Lang::Go, "package main\n"),
         (Lang::C, "int x;\n"),
+        (Lang::Yaml, "a: 1\n"),
+        (Lang::Dockerfile, "FROM x\n"),
+        (Lang::Java, "class A {}\n"),
+        (Lang::Kotlin, "fun main() {}\n"),
+        (Lang::CSharp, "class A {}\n"),
+        (Lang::Terraform, "a = 1\n"),
+        (Lang::Dart, "void main() {}\n"),
     ];
     assert_eq!(samples.len(), Lang::ALL.len());
     for (lang, text) in samples {

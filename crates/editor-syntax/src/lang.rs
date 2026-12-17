@@ -18,6 +18,15 @@ pub enum Lang {
     Bash,
     Go,
     C,
+    Yaml,
+    /// Dockerfile and Containerfile.
+    Dockerfile,
+    Java,
+    Kotlin,
+    CSharp,
+    /// Terraform and other HCL.
+    Terraform,
+    Dart,
 }
 
 /// Comment delimiters of a language.
@@ -50,10 +59,11 @@ const INDENT_PYTHON: &[char] = &[':', '(', '[', '{'];
 const INDENT_JSON: &[char] = &['{', '['];
 const INDENT_CSS: &[char] = &['{', '('];
 const INDENT_NONE: &[char] = &[];
+const INDENT_YAML: &[char] = &[':'];
 
 impl Lang {
     /// Every language this crate can highlight.
-    pub const ALL: [Lang; 12] = [
+    pub const ALL: [Lang; 19] = [
         Lang::Rust,
         Lang::Json,
         Lang::JavaScript,
@@ -66,6 +76,13 @@ impl Lang {
         Lang::Bash,
         Lang::Go,
         Lang::C,
+        Lang::Yaml,
+        Lang::Dockerfile,
+        Lang::Java,
+        Lang::Kotlin,
+        Lang::CSharp,
+        Lang::Terraform,
+        Lang::Dart,
     ];
 
     pub(crate) fn index(self) -> usize {
@@ -80,6 +97,10 @@ impl Lang {
             "Cargo.lock" | "Pipfile" | "poetry.lock" => return Some(Lang::Toml),
             ".bashrc" | ".bash_profile" | ".bash_login" | ".bash_logout" | ".profile"
             | ".zshrc" | ".zshenv" | ".zprofile" | "PKGBUILD" => return Some(Lang::Bash),
+            "Dockerfile" | "Containerfile" => return Some(Lang::Dockerfile),
+            _ if name.starts_with("Dockerfile.") || name.starts_with("Containerfile.") => {
+                return Some(Lang::Dockerfile);
+            }
             _ => {}
         }
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -96,6 +117,13 @@ impl Lang {
             "sh" | "bash" | "zsh" | "ksh" => Lang::Bash,
             "go" => Lang::Go,
             "c" | "h" => Lang::C,
+            "yaml" | "yml" => Lang::Yaml,
+            "dockerfile" | "containerfile" => Lang::Dockerfile,
+            "java" => Lang::Java,
+            "kt" | "kts" => Lang::Kotlin,
+            "cs" => Lang::CSharp,
+            "tf" | "tfvars" | "hcl" => Lang::Terraform,
+            "dart" => Lang::Dart,
             _ => return None,
         })
     }
@@ -119,6 +147,13 @@ impl Lang {
             "bash" | "sh" | "shell" | "shellscript" | "zsh" | "ksh" => Lang::Bash,
             "go" | "golang" => Lang::Go,
             "c" | "h" => Lang::C,
+            "yaml" | "yml" => Lang::Yaml,
+            "dockerfile" | "containerfile" => Lang::Dockerfile,
+            "java" => Lang::Java,
+            "kotlin" | "kt" | "kts" => Lang::Kotlin,
+            "csharp" | "c#" | "cs" => Lang::CSharp,
+            "terraform" | "tf" | "hcl" | "terraform-vars" => Lang::Terraform,
+            "dart" => Lang::Dart,
             _ => return None,
         })
     }
@@ -138,6 +173,13 @@ impl Lang {
             Lang::Bash => "shellscript",
             Lang::Go => "go",
             Lang::C => "c",
+            Lang::Yaml => "yaml",
+            Lang::Dockerfile => "dockerfile",
+            Lang::Java => "java",
+            Lang::Kotlin => "kotlin",
+            Lang::CSharp => "csharp",
+            Lang::Terraform => "terraform",
+            Lang::Dart => "dart",
         }
     }
 
@@ -145,11 +187,19 @@ impl Lang {
     pub fn comment_tokens(self) -> CommentTokens {
         const SLASH_STAR: Option<(&str, &str)> = Some(("/*", "*/"));
         match self {
-            Lang::Rust | Lang::JavaScript | Lang::TypeScript | Lang::Tsx | Lang::Go | Lang::C => {
-                CommentTokens { line: Some("//"), block: SLASH_STAR }
-            }
+            Lang::Rust
+            | Lang::JavaScript
+            | Lang::TypeScript
+            | Lang::Tsx
+            | Lang::Go
+            | Lang::C
+            | Lang::Java
+            | Lang::Kotlin
+            | Lang::CSharp
+            | Lang::Dart => CommentTokens { line: Some("//"), block: SLASH_STAR },
+            Lang::Terraform => CommentTokens { line: Some("#"), block: SLASH_STAR },
             Lang::Json => CommentTokens { line: None, block: None },
-            Lang::Python | Lang::Toml | Lang::Bash => {
+            Lang::Python | Lang::Toml | Lang::Bash | Lang::Yaml | Lang::Dockerfile => {
                 CommentTokens { line: Some("#"), block: None }
             }
             Lang::Css => CommentTokens { line: None, block: SLASH_STAR },
@@ -172,12 +222,12 @@ impl Lang {
     pub fn auto_close_pairs(self) -> &'static [(char, char)] {
         match self {
             Lang::Rust => CLOSE_RUST,
-            Lang::Json | Lang::Toml => CLOSE_JSON,
+            Lang::Json | Lang::Toml | Lang::Yaml | Lang::Dockerfile | Lang::Terraform => CLOSE_JSON,
             Lang::JavaScript | Lang::TypeScript | Lang::Tsx => CLOSE_JS,
             Lang::Html => CLOSE_HTML,
             Lang::Bash => CLOSE_BASH,
             Lang::Go => CLOSE_GO,
-            Lang::Python | Lang::Css | Lang::C => CLOSE_C_LIKE,
+            Lang::Python | Lang::Css | Lang::C | Lang::Java | Lang::Kotlin | Lang::CSharp | Lang::Dart => CLOSE_C_LIKE,
         }
     }
 
@@ -188,7 +238,8 @@ impl Lang {
             Lang::Python => INDENT_PYTHON,
             Lang::Json | Lang::Toml => INDENT_JSON,
             Lang::Css => INDENT_CSS,
-            Lang::Html => INDENT_NONE,
+            Lang::Html | Lang::Dockerfile => INDENT_NONE,
+            Lang::Yaml => INDENT_YAML,
             _ => INDENT_BRACES,
         }
     }
