@@ -957,10 +957,6 @@ impl EditorView {
         let errs = self.diagnostics.iter().filter(|d| d.severity == Severity::Error).count();
         let warns = self.diagnostics.iter().filter(|d| d.severity == Severity::Warning).count();
         x = cv.text(x, y, &format!("✖ {errs}  ⚠ {warns}"), th.status_fg);
-        if !self.status_note.is_empty() {
-            x += 2.0 * g.cell_w;
-            cv.text(x, y, &self.status_note, th.status_fg);
-        }
         let eol = match self.editor.buffer().eol() {
             editor_core::Eol::Lf => "LF",
             editor_core::Eol::CrLf => "CRLF",
@@ -970,7 +966,16 @@ impl EditorView {
         let lang = self.lang.map_or("Plain Text", |l| l.id());
         let parts = [self.position_text(), indent, "UTF-8".to_string(), eol.to_string(), lang.to_string()];
         let total: f32 = parts.iter().map(|p| text_cells(p) as f32 * g.cell_w).sum::<f32>() + (parts.len() - 1) as f32 * 2.0 * g.cell_w;
-        let mut x = r.right() - pad - total;
+        let right_x = r.right() - pad - total;
+        // The host's note takes the room between the counters and the right-hand items, cut with `…` when too long.
+        if !self.status_note.is_empty() {
+            x += 2.0 * g.cell_w;
+            let room = ((right_x - x - 2.0 * g.cell_w) / g.cell_w).floor();
+            if room >= 2.0 {
+                cv.text(x, y, &fit(&self.status_note, room as usize), th.status_fg);
+            }
+        }
+        let mut x = right_x;
         for p in &parts {
             x = cv.text(x, y, p, th.status_fg) + 2.0 * g.cell_w;
         }

@@ -971,6 +971,34 @@ fn the_host_note_is_drawn_in_the_status_bar() {
 }
 
 #[test]
+fn a_long_host_note_is_cut_before_it_reaches_the_right_hand_status_items() {
+    let mut v = view("fn main() {}\n");
+    let status_y = |v: &mut EditorView| v.geometry().status.map(|r| (r.y, r.bottom())).unwrap();
+    let row = |v: &mut EditorView| -> Vec<(f32, char)> {
+        let (top, bottom) = status_y(v);
+        let f = v.paint();
+        f.layers.iter().flat_map(|l| &l.items).filter_map(|i| if let editor_view::Item::Glyph { x, y, ch, .. } = i { (*y >= top && *y < bottom).then_some((*x, *ch)) } else { None }).collect()
+    };
+    v.status_note = "a-very-long-note ".repeat(30);
+    let glyphs = row(&mut v);
+    let right_start = glyphs.iter().filter(|(_, c)| *c == 'U').map(|(x, _)| *x).fold(f32::MAX, f32::min); // "UTF-8"
+    let spaces_start = glyphs.iter().filter(|(_, c)| *c == 'S').map(|(x, _)| *x).fold(f32::MAX, f32::min); // "Spaces"
+    assert!(spaces_start < f32::MAX && right_start < f32::MAX, "the right-hand items are drawn");
+    let note_end = glyphs.iter().filter(|(x, _)| *x < spaces_start - 1.0).map(|(x, _)| *x).fold(0.0, f32::max);
+    assert!(note_end + 8.0 <= spaces_start, "the note ends at {note_end}, the items start at {spaces_start}");
+    assert!(glyphs.iter().any(|(_, c)| *c == '…'), "a cut note ends with an ellipsis");
+    // a short note is untouched
+    v.status_note = "branch-x".into();
+    let s: String = row(&mut v).iter().map(|(_, c)| *c).collect();
+    assert!(s.contains("branch-x") && !s.contains('…'));
+    // no room at all: the note is left out, the items stay
+    let mut narrow = EditorView::new("x\n", 1.0, 260.0, 300.0);
+    narrow.status_note = "something long".into();
+    let s: String = row(&mut narrow).iter().map(|(_, c)| *c).collect();
+    assert!(s.contains("UTF-8"), "{s}");
+}
+
+#[test]
 fn a_host_prompt_answers_with_the_typed_text_and_escape_stays_silent() {
     let mut v = view("x\n");
     v.open_prompt("Folder to open", "/tmp/");
