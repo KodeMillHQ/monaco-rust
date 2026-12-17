@@ -42,6 +42,8 @@ pub enum ViewEvent {
     RequestQuickOpen,
     /// A custom picker row was chosen (index given to `open_picker`).
     PickerChosen(usize),
+    /// Enter in a prompt opened with `open_prompt`.
+    PromptSubmitted(String),
 }
 
 #[derive(Clone, Debug)]
@@ -206,6 +208,7 @@ pub struct EditorView {
     pub peek: Option<PeekBox>,
     /// What a confirmed input prompt is for.
     input_for: Option<usize>,
+    host_prompt: bool,
     pub symbols: Vec<ViewSymbol>,
     pub(crate) find_memory: Option<(String, FindOptions)>,
     pub picker: Option<Picker>,
@@ -276,6 +279,7 @@ impl EditorView {
             find: None,
             peek: None,
             input_for: None,
+            host_prompt: false,
             symbols: Vec::new(),
             find_memory: None,
             picker: None,
@@ -1032,6 +1036,15 @@ impl EditorView {
 
     pub fn set_signature(&mut self, s: Option<SignatureInfoView>) {
         self.signature = s;
+    }
+
+    /// Open a one-line text prompt (a folder to open, a name to give). Enter answers with
+    /// `ViewEvent::PromptSubmitted`; Escape closes it silently.
+    pub fn open_prompt(&mut self, prompt: &str, initial: &str) {
+        let mut p = Picker::new(PickerMode::Input, prompt, Vec::new());
+        p.field.set_text(initial);
+        self.picker = Some(p);
+        self.host_prompt = true;
     }
 
     /// Open a host-supplied picker (quick open, symbols).
@@ -2186,7 +2199,10 @@ impl EditorView {
         let Some(p) = self.picker.as_mut() else { return };
         match p.key(key, mods, rows) {
             PickerOutcome::None => {}
-            PickerOutcome::Close => self.picker = None,
+            PickerOutcome::Close => {
+                self.picker = None;
+                self.host_prompt = false;
+            }
             PickerOutcome::Choose(PickerData::Run(a)) => {
                 self.picker = None;
                 self.run_action(a);
@@ -2211,6 +2227,8 @@ impl EditorView {
                     if !name.is_empty() {
                         self.events.push(ViewEvent::RequestRename { offset, new_name: name });
                     }
+                } else if std::mem::take(&mut self.host_prompt) {
+                    self.events.push(ViewEvent::PromptSubmitted(text));
                 }
             }
             PickerOutcome::Goto(text) => {

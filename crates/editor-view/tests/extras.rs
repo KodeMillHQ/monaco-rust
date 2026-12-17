@@ -969,3 +969,20 @@ fn the_host_note_is_drawn_in_the_status_bar() {
     v.status_note = "branch-x".into();
     assert!(glyphs(&mut v).contains("branch-x"));
 }
+
+#[test]
+fn a_host_prompt_answers_with_the_typed_text_and_escape_stays_silent() {
+    let mut v = view("x\n");
+    v.open_prompt("Folder to open", "/tmp/");
+    text(&mut v, "abc");
+    key(&mut v, Key::Enter, Mods::NONE);
+    let evs = v.drain_events();
+    assert!(evs.iter().any(|e| matches!(e, editor_view::ViewEvent::PromptSubmitted(t) if t == "/tmp/abc")), "{evs:?}");
+    v.open_prompt("Folder to open", "");
+    text(&mut v, "zzz");
+    key(&mut v, Key::Escape, Mods::NONE);
+    assert!(v.drain_events().iter().all(|e| !matches!(e, editor_view::ViewEvent::PromptSubmitted(_))));
+    // a later Enter in the editor must not resurrect the prompt
+    key(&mut v, Key::Enter, Mods::NONE);
+    assert!(v.drain_events().iter().all(|e| !matches!(e, editor_view::ViewEvent::PromptSubmitted(_))));
+}
