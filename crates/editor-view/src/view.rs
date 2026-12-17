@@ -1110,10 +1110,12 @@ impl EditorView {
         if self.features.signature && self.features.signature_triggers.contains(&c) {
             self.events.push(ViewEvent::RequestSignatureHelp { offset: caret });
         }
-        if self.completion.is_none() && !self.features.completion && !self.snippets.is_empty() && !self.editor.selections().is_multi() && editor_core::motion::is_word_char(c) && !self.in_prose(caret) {
+        // without a language server: the words of the document, and snippets
+        if self.completion.is_none() && !self.features.completion && !self.editor.selections().is_multi() && editor_core::motion::is_word_char(c) && !self.in_prose(caret) {
             let n = self.editor.buffer().chars_backward(caret).take_while(|&c| editor_core::motion::is_word_char(c)).count();
             if n >= 2 {
-                self.set_completions(Vec::new());
+                let words = self.word_entries(caret - n, caret);
+                self.set_completions(words);
             }
         }
         if self.completion.is_none() && self.features.completion && !self.editor.selections().is_multi() {
@@ -1221,6 +1223,45 @@ impl EditorView {
         let col = p.col.saturating_sub(1);
         let spans = self.highlighter.spans_for_lines(buf, p.line, p.line + 1);
         spans.first().is_some_and(|sp| sp.iter().any(|s| s.start_col <= col && col < s.end_col && matches!(s.kind, editor_syntax::TokenKind::String | editor_syntax::TokenKind::Comment)))
+    }
+
+    /// Suggestions made of the words already in the document, for the word
+    /// being typed at `anchor..caret` (what an editor offers with no language server).
+    fn word_entries(&self, anchor: usize, caret: usize) -> Vec<CompletionEntry> {
+        const MAX_LINES: usize = 100_000;
+        const MAX_WORDS: usize = 5_000;
+        let buf = self.editor.buffer();
+        let typed = buf.slice_to_string(anchor..caret);
+        let typed_lc = typed.to_lowercase();
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        'lines: for line in 0..buf.len_lines().min(MAX_LINES) {
+            let text = buf.line_text(line);
+            let mut word = String::new();
+            for c in text.chars().chain(std::iter::once(' ')) {
+                if editor_core::motion::is_word_char(c) {
+                    word.push(c);
+                    continue;
+                }
+                if word.chars().count() >= 3 && word != typed && word.to_lowercase().starts_with(&typed_lc) && seen.insert(word.clone()) {
+                    out.push(CompletionEntry {
+                        label: word.clone(),
+                        detail: String::new(),
+                        kind: 't',
+                        insert_text: word.clone(),
+                        filter_text: word.clone(),
+                        sort_text: word.to_lowercase(),
+                        replace: None,
+                        snippet: false,
+                    });
+                    if out.len() >= MAX_WORDS {
+                        break 'lines;
+                    }
+                }
+                word.clear();
+            }
+        }
+        out
     }
 
     /// Replace the snippets that complete by prefix.

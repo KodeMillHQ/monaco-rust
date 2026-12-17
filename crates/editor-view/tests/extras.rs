@@ -777,3 +777,43 @@ fn keystroke_cost_on_a_large_file() {
         println!("{label}: {lines} lines, keystroke + repaint = {per:?}");
     }
 }
+
+// ---- word-based completion (no language server) ---------------------------------------------------
+
+#[test]
+fn typing_offers_the_words_already_in_the_document() {
+    let mut v = plain("let foobar_count = 1;\nlet foo_baz = 2;\nlet other = 3;\n");
+    v.editor.set_selections(SelectionSet::single(Selection::caret(v.editor.buffer().len_chars())));
+    type_chars(&mut v, "foo");
+    let p = v.completion.as_ref().expect("popup");
+    let labels: Vec<&str> = p.shown.iter().map(|&i| p.all[i].label.as_str()).collect();
+    assert!(labels.contains(&"foobar_count") && labels.contains(&"foo_baz"), "{labels:?}");
+    assert!(!labels.contains(&"other"), "{labels:?}");
+    assert!(!labels.contains(&"foo"), "the word being typed is not offered to itself");
+    shot(&mut v, "extras_word_completion");
+    key(&mut v, Key::Enter, Mods::NONE);
+    assert!(v.editor.text().ends_with("foobar_count") || v.editor.text().ends_with("foo_baz"), "{:?}", v.editor.text());
+}
+
+#[test]
+fn word_completion_matches_case_insensitively_and_stays_out_of_comments() {
+    let mut v = plain("HttpClient\n");
+    v.editor.set_selections(SelectionSet::single(Selection::caret(11)));
+    type_chars(&mut v, "htt");
+    assert!(v.completion.as_ref().is_some_and(|p| p.all.iter().any(|e| e.label == "HttpClient")));
+
+    let mut v = plain("HttpClient\n// htt");
+    key(&mut v, Key::End, Mods::CTRL);
+    type_chars(&mut v, "p");
+    assert!(v.completion.is_none(), "no popup inside a comment");
+}
+
+#[test]
+fn short_words_and_single_letters_stay_quiet() {
+    let mut v = plain("a ab abc\n");
+    key(&mut v, Key::End, Mods::CTRL);
+    type_chars(&mut v, "a");
+    assert!(v.completion.is_none());
+    type_chars(&mut v, "b");
+    assert!(v.completion.as_ref().is_none_or(|p| p.all.iter().all(|e| e.label.chars().count() >= 3)));
+}
